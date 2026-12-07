@@ -8,6 +8,15 @@ dev.sqlite3
 .env.*
 !.env.example
 
+# Deliberately tracked, despite the rule above. It holds no secrets: every
+# NEXT_PUBLIC_* value is compiled into the public browser bundle, so there is
+# nothing in it to hide. It IS load-bearing though — without it a production
+# build falls back to api.ts's http://127.0.0.1:8000 and ships a frontend
+# pointing at localhost. Anything that differs per install goes in
+# ug_radio_ux/.env.production.local, which the rule above already ignores and
+# which Next.js loads at higher precedence.
+!ug_radio_ux/.env.production
+
 # Python
 __pycache__/
 *.pyc

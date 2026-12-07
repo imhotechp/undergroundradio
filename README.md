@@ -32,6 +32,21 @@ npm ci
 npm run build   # picks up .env.production (NEXT_PUBLIC_API_BASE_URL=/api) automatically
 ```
 
+`.env.production` is tracked and holds only values shared by every install, so
+leave it alone. Anything specific to this machine goes in an untracked
+`ug_radio_ux/.env.production.local`, which Next.js loads at higher precedence:
+
+```bash
+cat > ug_radio_ux/.env.production.local <<'ENV'
+NEXT_PUBLIC_SENTRY_DSN=https://...ingest.sentry.io/...
+ENV
+```
+
+Editing the tracked file on the server instead is what makes a later `git pull`
+abort with "local changes would be overwritten by merge". Both are read at
+**build** time, not run time — `NEXT_PUBLIC_*` values are compiled into the
+bundle, so changing either one needs `npm run build` again, not just a restart.
+
 ## 3. Confirm the RS256 JWT keys exist
 
 `settings.py` expects real keys at `/srv/mp3private.key` and `/srv/mp3public.key`
