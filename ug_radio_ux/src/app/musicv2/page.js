@@ -6,6 +6,8 @@ import Link from "next/link";
 import { ApiError, login, redeemToken, signup } from "@/app/lib/api";
 import { getAccessToken } from "@/app/lib/auth";
 import { StatusCard } from "@/app/components/library-components/StatusCard";
+import { JuugPreviewCard, JuugPreviewSkeleton } from "@/app/components/JuugPreviewCard";
+import { fetchJuugPreview, formatUsedAt } from "@/app/lib/juug-preview";
 
 export default function MusicV2Page() {
   return (
@@ -72,6 +74,17 @@ function MusicV2Form() {
   const [fieldErrors, setFieldErrors] = useState({});
   const [submitting, setSubmitting] = useState(false);
 
+  // What's on the card, read from mp3juug. null means we couldn't find out,
+  // which renders as "no preview" and never as "this card is bad".
+  const [preview, setPreview] = useState(null);
+  const [previewLoading, setPreviewLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  // Set when someone chooses to push past a card we believe is spent or
+  // mid-redemption. Our read of that can be wrong — a stale pending row, a
+  // redemption that half-failed — and nobody holding a real card should be
+  // stuck on a screen that only says no.
+  const [overrideCardState, setOverrideCardState] = useState(false);
+
   // Checked in an effect (client-only) rather than during initial state so
   // server and client render the same thing on first paint — getAccessToken
   // reads localStorage, which doesn't exist during SSR.
@@ -101,6 +114,39 @@ function MusicV2Form() {
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Fetched for everyone, including a fan who's already logged in and whose
+  // add is in flight from the effect above — that redeem doesn't wait on
+  // this, so it costs the happy path nothing, and it lets the "adding" and
+  // "couldn't add" screens name the actual songs instead of "your song".
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    fetchJuugPreview(token)
+      .then((result) => {
+        if (cancelled) return;
+        setPreview(result);
+        setPreviewLoading(false);
+      })
+      .catch(() => {
+        // fetchJuugPreview resolves null for every failure it knows about,
+        // so this only fires on a bug in it — and a skeleton that never
+        // resolves would be worse than no preview at all.
+        if (!cancelled) setPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+
+  async function refreshPreview() {
+    setRefreshing(true);
+    try {
+      setPreview(await fetchJuugPreview(token));
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   function toggleMode() {
     setError("");
@@ -181,7 +227,14 @@ function MusicV2Form() {
   }
 
   if (redeemState === "redeeming") {
-    return <StatusCard>Adding your song to your library...</StatusCard>;
+    const adding = preview?.trackCount ?? 0;
+    return (
+      <StatusCard>
+        {adding > 0
+          ? `Adding ${adding} song${adding === 1 ? "" : "s"} to your library...`
+          : "Adding your song to your library..."}
+      </StatusCard>
+    );
   }
 
   // Falling through to the signup/login form below would show it to someone
@@ -198,6 +251,13 @@ function MusicV2Form() {
             You&apos;re still signed in — try opening the link again, or check your
             library in case it actually went through.
           </p>
+          {preview?.status === "used" && (
+            <p className="text-sm text-white/60">
+              This card reads as already redeemed
+              {formatUsedAt(preview.usedAt) ? ` on ${formatUsedAt(preview.usedAt)}` : ""},
+              which would explain it.
+            </p>
+          )}
           <Link
             href="/home"
             className="mt-2 inline-block w-full rounded-lg py-2.5 text-center font-medium text-white"
@@ -210,151 +270,237 @@ function MusicV2Form() {
     );
   }
 
+  // A spent card, surfaced before the form instead of after it. This was the
+  // costliest screen we didn't have: there was no way to learn a card was
+  // dead without signing up first, so we took someone's details and then
+  // told them there was nothing to give them.
+  if (!overrideCardState && preview?.status === "used") {
+    const when = formatUsedAt(preview.usedAt);
+    return (
+      <div className="flex min-h-dvh flex-col px-6 py-12 text-[var(--theme-fg)]">
+        <div className="mx-auto my-auto w-full max-w-sm space-y-4">
+          <JuugPreviewCard preview={preview} />
+          <div className="space-y-3 rounded-2xl border border-white/10 bg-[rgb(var(--theme-bg-rgb)/70%)] p-6 shadow-2xl backdrop-blur-xl">
+            <h1 className="text-xl font-bold tracking-tight">This card has been used</h1>
+            <p className="text-sm text-white/60">
+              {when
+                ? `These songs were added to a library on ${when}.`
+                : "These songs have already been added to a library."}{" "}
+              Each card works once.
+            </p>
+            <p className="text-sm text-white/60">
+              If that was you, they&apos;re already in your library.
+            </p>
+            <Link
+              href="/login"
+              className="mt-1 inline-block w-full rounded-lg py-2.5 text-center font-medium text-white"
+              style={{ backgroundColor: "var(--theme-accent)" }}
+            >
+              Log in to your library
+            </Link>
+            <button
+              type="button"
+              onClick={() => setOverrideCardState(true)}
+              className="w-full text-center text-sm text-white/50"
+            >
+              Use this card anyway
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // A claim on this card is in flight — nearly always the same person in a
+  // second tab or on a double tap. "Wait a moment" is the truth; "already
+  // used" would be a lie that costs them the card.
+  if (!overrideCardState && preview?.status === "processing") {
+    return (
+      <div className="flex min-h-dvh flex-col px-6 py-12 text-[var(--theme-fg)]">
+        <div className="mx-auto my-auto w-full max-w-sm space-y-4">
+          <JuugPreviewCard preview={preview} />
+          <div className="space-y-3 rounded-2xl border border-white/10 bg-[rgb(var(--theme-bg-rgb)/70%)] p-6 shadow-2xl backdrop-blur-xl">
+            <h1 className="text-xl font-bold tracking-tight">Already on its way</h1>
+            <p className="text-sm text-white/60">
+              This card is being redeemed right now. Give it a few seconds, then
+              check again.
+            </p>
+            <button
+              type="button"
+              onClick={refreshPreview}
+              disabled={refreshing}
+              className="w-full rounded-lg py-2.5 font-medium text-white disabled:opacity-50"
+              style={{ backgroundColor: "var(--theme-accent)" }}
+            >
+              {refreshing ? "Checking..." : "Check again"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setOverrideCardState(true)}
+              className="w-full text-center text-sm text-white/50"
+            >
+              Sign up or log in anyway
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex min-h-dvh flex-col justify-center px-6 py-12 text-[var(--theme-fg)]">
-      <form
-        onSubmit={handleSubmit}
-        className="mx-auto w-full max-w-sm space-y-5 rounded-2xl border border-white/10 bg-[rgb(var(--theme-bg-rgb)/70%)] p-6 shadow-2xl backdrop-blur-xl"
-      >
-        <div className="flex items-start justify-between gap-3">
-          <h1 className="text-2xl font-bold tracking-tight">
-            {mode === "signup" ? "Create your account" : "Log in"}
-          </h1>
+    <div className="flex min-h-dvh flex-col px-6 py-12 text-[var(--theme-fg)]">
+      <div className="mx-auto my-auto w-full max-w-sm space-y-4">
+        {previewLoading ? (
+          <JuugPreviewSkeleton />
+        ) : (
+          preview && <JuugPreviewCard preview={preview} />
+        )}
+        <form
+          onSubmit={handleSubmit}
+          className="space-y-5 rounded-2xl border border-white/10 bg-[rgb(var(--theme-bg-rgb)/70%)] p-6 shadow-2xl backdrop-blur-xl"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <h1 className="text-2xl font-bold tracking-tight">
+              {mode === "signup" ? "Create your account" : "Log in"}
+            </h1>
+            <button
+              type="button"
+              onClick={toggleMode}
+              className="shrink-0 pt-1 text-right text-xs font-medium text-white/50 underline-offset-2 hover:underline"
+            >
+              {mode === "signup" ? "Already have an account? Log in" : "New here? Sign up"}
+            </button>
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="username" className="text-sm text-white/60">
+              Username
+            </label>
+            <input
+              id="username"
+              name="username"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              value={username}
+              onChange={updateField(setUsername, "username")}
+              required
+              aria-invalid={!!fieldErrors.username}
+              aria-describedby={fieldErrors.username ? "username-error" : undefined}
+              className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.username ? "border-red-400/70" : "border-white/20"}`}
+            />
+            {fieldErrors.username && (
+              <p id="username-error" role="alert" className="text-sm text-red-400">
+                {fieldErrors.username}
+              </p>
+            )}
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="password" className="text-sm text-white/60">
+              Password
+            </label>
+            <input
+              id="password"
+              name="password"
+              type="password"
+              autoComplete={mode === "signup" ? "new-password" : "current-password"}
+              value={password}
+              onChange={updateField(setPassword, "password")}
+              required
+              aria-invalid={!!fieldErrors.password}
+              aria-describedby={fieldErrors.password ? "password-error" : undefined}
+              className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.password ? "border-red-400/70" : "border-white/20"}`}
+            />
+            {fieldErrors.password && (
+              <p id="password-error" role="alert" className="text-sm text-red-400">
+                {fieldErrors.password}
+              </p>
+            )}
+          </div>
+
+          {mode === "signup" && (
+            <>
+              <div className="space-y-1">
+                <label htmlFor="email" className="text-sm text-white/60">
+                  Email
+                </label>
+                <input
+                  id="email"
+                  name="email"
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={updateField(setEmail, "email")}
+                  required
+                  aria-invalid={!!fieldErrors.email}
+                  aria-describedby={fieldErrors.email ? "email-error" : undefined}
+                  className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.email ? "border-red-400/70" : "border-white/20"}`}
+                />
+                {fieldErrors.email && (
+                  <p id="email-error" role="alert" className="text-sm text-red-400">
+                    {fieldErrors.email}
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="phoneNumber" className="text-sm text-white/60">
+                  Phone Number
+                </label>
+                <input
+                  id="phoneNumber"
+                  name="phoneNumber"
+                  type="tel"
+                  autoComplete="tel"
+                  placeholder="5551234567"
+                  value={phoneNumber}
+                  onChange={updateField(setPhoneNumber, "phoneNumber")}
+                  required
+                  aria-invalid={!!fieldErrors.phoneNumber}
+                  aria-describedby={fieldErrors.phoneNumber ? "phoneNumber-error" : undefined}
+                  className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.phoneNumber ? "border-red-400/70" : "border-white/20"}`}
+                />
+                {fieldErrors.phoneNumber && (
+                  <p id="phoneNumber-error" role="alert" className="text-sm text-red-400">
+                    {fieldErrors.phoneNumber}
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+
+          {error && <p className="text-sm text-red-400">{error}</p>}
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full rounded-lg py-2.5 font-medium text-white disabled:opacity-50"
+            style={{ backgroundColor: "var(--theme-accent)" }}
+          >
+            {submitting
+              ? mode === "signup"
+                ? "Creating account..."
+                : "Logging in..."
+              : mode === "signup"
+                ? preview
+                  ? "Add to my library"
+                  : "Create account"
+                : "Log in"}
+          </button>
+
           <button
             type="button"
             onClick={toggleMode}
-            className="shrink-0 pt-1 text-right text-xs font-medium text-white/50 underline-offset-2 hover:underline"
+            className="w-full text-center text-sm text-white/50"
           >
-            {mode === "signup" ? "Already have an account? Log in" : "New here? Sign up"}
+            {mode === "signup"
+              ? "Already have an account? Log in instead"
+              : "New here? Create an account instead"}
           </button>
-        </div>
-
-        <div className="space-y-1">
-          <label htmlFor="username" className="text-sm text-white/60">
-            Username
-          </label>
-          <input
-            id="username"
-            name="username"
-            autoComplete="username"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            value={username}
-            onChange={updateField(setUsername, "username")}
-            required
-            aria-invalid={!!fieldErrors.username}
-            aria-describedby={fieldErrors.username ? "username-error" : undefined}
-            className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.username ? "border-red-400/70" : "border-white/20"}`}
-          />
-          {fieldErrors.username && (
-            <p id="username-error" role="alert" className="text-sm text-red-400">
-              {fieldErrors.username}
-            </p>
-          )}
-        </div>
-
-        <div className="space-y-1">
-          <label htmlFor="password" className="text-sm text-white/60">
-            Password
-          </label>
-          <input
-            id="password"
-            name="password"
-            type="password"
-            autoComplete={mode === "signup" ? "new-password" : "current-password"}
-            value={password}
-            onChange={updateField(setPassword, "password")}
-            required
-            aria-invalid={!!fieldErrors.password}
-            aria-describedby={fieldErrors.password ? "password-error" : undefined}
-            className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.password ? "border-red-400/70" : "border-white/20"}`}
-          />
-          {fieldErrors.password && (
-            <p id="password-error" role="alert" className="text-sm text-red-400">
-              {fieldErrors.password}
-            </p>
-          )}
-        </div>
-
-        {mode === "signup" && (
-          <>
-            <div className="space-y-1">
-              <label htmlFor="email" className="text-sm text-white/60">
-                Email
-              </label>
-              <input
-                id="email"
-                name="email"
-                type="email"
-                autoComplete="email"
-                value={email}
-                onChange={updateField(setEmail, "email")}
-                required
-                aria-invalid={!!fieldErrors.email}
-                aria-describedby={fieldErrors.email ? "email-error" : undefined}
-                className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.email ? "border-red-400/70" : "border-white/20"}`}
-              />
-              {fieldErrors.email && (
-                <p id="email-error" role="alert" className="text-sm text-red-400">
-                  {fieldErrors.email}
-                </p>
-              )}
-            </div>
-
-            <div className="space-y-1">
-              <label htmlFor="phoneNumber" className="text-sm text-white/60">
-                Phone Number
-              </label>
-              <input
-                id="phoneNumber"
-                name="phoneNumber"
-                type="tel"
-                autoComplete="tel"
-                placeholder="5551234567"
-                value={phoneNumber}
-                onChange={updateField(setPhoneNumber, "phoneNumber")}
-                required
-                aria-invalid={!!fieldErrors.phoneNumber}
-                aria-describedby={fieldErrors.phoneNumber ? "phoneNumber-error" : undefined}
-                className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.phoneNumber ? "border-red-400/70" : "border-white/20"}`}
-              />
-              {fieldErrors.phoneNumber && (
-                <p id="phoneNumber-error" role="alert" className="text-sm text-red-400">
-                  {fieldErrors.phoneNumber}
-                </p>
-              )}
-            </div>
-          </>
-        )}
-
-        {error && <p className="text-sm text-red-400">{error}</p>}
-
-        <button
-          type="submit"
-          disabled={submitting}
-          className="w-full rounded-lg py-2.5 font-medium text-white disabled:opacity-50"
-          style={{ backgroundColor: "var(--theme-accent)" }}
-        >
-          {submitting
-            ? mode === "signup"
-              ? "Creating account..."
-              : "Logging in..."
-            : mode === "signup"
-              ? "Create account"
-              : "Log in"}
-        </button>
-
-        <button
-          type="button"
-          onClick={toggleMode}
-          className="w-full text-center text-sm text-white/50"
-        >
-          {mode === "signup"
-            ? "Already have an account? Log in instead"
-            : "New here? Create an account instead"}
-        </button>
-      </form>
+        </form>
+      </div>
     </div>
   );
 }
