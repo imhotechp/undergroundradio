@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
-import { ApiError, login, redeemToken, signup } from "@/app/lib/api";
+import { ApiError, login, redeemToken, requestPasswordReset, signup } from "@/app/lib/api";
 import { getAccessToken } from "@/app/lib/auth";
 import { StatusCard } from "@/app/components/library-components/StatusCard";
 import { JuugPreviewCard, JuugPreviewSkeleton } from "@/app/components/JuugPreviewCard";
@@ -17,41 +17,29 @@ export default function MusicV2Page() {
   );
 }
 
-// Mirrors the backend's AccountSerializer.validate() (myapp/serializers.py)
-// exactly, so obvious mistakes surface instantly under the right box instead
-// of waiting on a round trip. The backend re-checks all of this regardless —
-// this is only for faster feedback, not the source of truth.
-const USERNAME_RE = /^\w{3,20}$/;
+// Mirrors the backend's AccountSerializer.validate() (myapp/serializers.py),
+// so obvious mistakes surface instantly under the right box instead of waiting
+// on a round trip. The backend re-checks all of this regardless — this is only
+// for faster feedback, not the source of truth.
 const PASSWORD_RE = /^[a-zA-Z0-9_!@#$]{8,}$/;
 const EMAIL_RE = /^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9.-]+$/;
-const PHONE_RE = /^\d{10}$/;
 
-function validateSignupFields({ username, password, email, phoneNumber }) {
+// Email is the only required field. This screen is reached by someone holding
+// a card they already paid for, and it used to ask for a username, an 8-char
+// password, an email and a 10-digit phone number before handing over music
+// that was already theirs. A password here is opt-in; without one the account
+// signs in by emailed link.
+function validateSignupFields({ email, password }) {
   const errors = {};
-  if (!USERNAME_RE.test(username)) {
-    errors.username = username.length < 3 || username.length > 20
-      ? "Username must be between 3 and 20 characters."
-      : "Only letters, numbers, and underscores are allowed in username.";
+  if (!EMAIL_RE.test(email)) {
+    errors.email = "Enter a valid email address.";
   }
-  if (!PASSWORD_RE.test(password)) {
+  if (password && !PASSWORD_RE.test(password)) {
     errors.password = password.length < 8
       ? "Password must be at least 8 characters long."
       : 'Only letters, numbers, and these special characters "_!@#$" are allowed in password.';
   }
-  if (!EMAIL_RE.test(email)) {
-    errors.email = "Enter a valid email address.";
-  }
-  if (!PHONE_RE.test(phoneNumber)) {
-    errors.phoneNumber = "Enter a valid 10-digit US phone number.";
-  }
   return errors;
-}
-
-// Backend field errors come back snake_case (phone_number); form state is camelCase.
-function mapServerFieldErrors(fields) {
-  if (!fields) return {};
-  const { phone_number, ...rest } = fields;
-  return phone_number !== undefined ? { ...rest, phoneNumber: phone_number } : rest;
 }
 
 function MusicV2Form() {
@@ -66,10 +54,16 @@ function MusicV2Form() {
   const [redeemState, setRedeemState] = useState("idle");
 
   const [mode, setMode] = useState("signup"); // signup | login
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
+  // One box for both modes: signing up it's an email, logging in it's an email
+  // or a username, because LoginView resolves either.
   const [email, setEmail] = useState("");
-  const [phoneNumber, setPhoneNumber] = useState("");
+  const [password, setPassword] = useState("");
+  // Signup only. Hidden until asked for, so the default path is one field.
+  const [wantsPassword, setWantsPassword] = useState(false);
+  // Login only: the emailed-link fallback, which is the ONLY way in for an
+  // account created without a password.
+  const [linkSending, setLinkSending] = useState(false);
+  const [linkSent, setLinkSent] = useState(false);
   const [error, setError] = useState("");
   const [fieldErrors, setFieldErrors] = useState({});
   const [submitting, setSubmitting] = useState(false);
@@ -151,7 +145,30 @@ function MusicV2Form() {
   function toggleMode() {
     setError("");
     setFieldErrors({});
+    setLinkSent(false);
     setMode((m) => (m === "signup" ? "login" : "signup"));
+  }
+
+  // The emailed link doubles as "set your first password" (see
+  // PasswordResetConfirmView), which is what makes a passwordless signup
+  // recoverable at all. Deliberately says the same thing whether or not the
+  // account exists — the backend won't say either, and neither should this.
+  async function sendSignInLink() {
+    if (!email.trim()) {
+      setFieldErrors({ email: "Enter your email first." });
+      return;
+    }
+    setError("");
+    setFieldErrors({});
+    setLinkSending(true);
+    try {
+      await requestPasswordReset(email.trim());
+      setLinkSent(true);
+    } catch {
+      setError("Could not send the link. Try again.");
+    } finally {
+      setLinkSending(false);
+    }
   }
 
   function updateField(setter, name) {
@@ -173,7 +190,7 @@ function MusicV2Form() {
     setFieldErrors({});
 
     if (mode === "signup") {
-      const clientErrors = validateSignupFields({ username, password, email, phoneNumber });
+      const clientErrors = validateSignupFields({ email, password: wantsPassword ? password : "" });
       if (Object.keys(clientErrors).length > 0) {
         setFieldErrors(clientErrors);
         return;
@@ -183,9 +200,9 @@ function MusicV2Form() {
     setSubmitting(true);
     try {
       if (mode === "signup") {
-        await signup(username, password, email, phoneNumber, token);
+        await signup(email.trim(), wantsPassword ? password : undefined, token);
       } else {
-        await login(username, password, token);
+        await login(email.trim(), password, token);
       }
       // The song this token references is attached by mp3juug.com in a
       // separate, async server-to-server call that isn't guaranteed to have
@@ -194,10 +211,17 @@ function MusicV2Form() {
       router.push("/home?justJoined=1");
     } catch (err) {
       const message = err.message ?? "Something went wrong.";
-      const serverFields = err instanceof ApiError ? mapServerFieldErrors(err.fields) : undefined;
-      // signup failed because this username already has an account — switch
-      // them into login mode instead of leaving them stuck on a dead-end error
-      if (mode === "signup" && serverFields?.username?.toLowerCase().includes("already taken")) {
+      const serverFields = err instanceof ApiError ? err.fields : undefined;
+      // This address already has an account. A fan holding a card can't act on
+      // that as an error, so move them into login with the email they just
+      // typed still in the box — and point at the emailed link, since they may
+      // have signed up without a password and have none to remember.
+      if (mode === "signup" && serverFields?.email?.toLowerCase().includes("already has an account")) {
+        setMode("login");
+        setPassword("");
+        setWantsPassword(false);
+        setError("You already have an account with that email — log in below, or have us email you a link.");
+      } else if (mode === "signup" && serverFields?.username?.toLowerCase().includes("already taken")) {
         setMode("login");
         setPassword("");
         setError("You already have an account with that username — log in below to add this song to your library.");
@@ -373,102 +397,101 @@ function MusicV2Form() {
           </div>
 
           <div className="space-y-1">
-            <label htmlFor="username" className="text-sm text-white/60">
-              Username
+            <label htmlFor="email" className="text-sm text-white/60">
+              {mode === "signup" ? "Email" : "Email or username"}
             </label>
             <input
-              id="username"
-              name="username"
-              autoComplete="username"
+              id="email"
+              name="email"
+              // Not type="email" when logging in: a username is valid here too,
+              // and the browser would refuse to submit it.
+              type={mode === "signup" ? "email" : "text"}
+              autoComplete={mode === "signup" ? "email" : "username"}
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
-              value={username}
-              onChange={updateField(setUsername, "username")}
+              value={email}
+              onChange={updateField(setEmail, "email")}
               required
-              aria-invalid={!!fieldErrors.username}
-              aria-describedby={fieldErrors.username ? "username-error" : undefined}
-              className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.username ? "border-red-400/70" : "border-white/20"}`}
+              aria-invalid={!!fieldErrors.email}
+              aria-describedby={fieldErrors.email ? "email-error" : undefined}
+              className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.email ? "border-red-400/70" : "border-white/20"}`}
             />
-            {fieldErrors.username && (
-              <p id="username-error" role="alert" className="text-sm text-red-400">
-                {fieldErrors.username}
+            {fieldErrors.email && (
+              <p id="email-error" role="alert" className="text-sm text-red-400">
+                {fieldErrors.email}
               </p>
             )}
           </div>
 
-          <div className="space-y-1">
-            <label htmlFor="password" className="text-sm text-white/60">
-              Password
-            </label>
-            <input
-              id="password"
-              name="password"
-              type="password"
-              autoComplete={mode === "signup" ? "new-password" : "current-password"}
-              value={password}
-              onChange={updateField(setPassword, "password")}
-              required
-              aria-invalid={!!fieldErrors.password}
-              aria-describedby={fieldErrors.password ? "password-error" : undefined}
-              className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.password ? "border-red-400/70" : "border-white/20"}`}
-            />
-            {fieldErrors.password && (
-              <p id="password-error" role="alert" className="text-sm text-red-400">
-                {fieldErrors.password}
+          {mode === "login" || wantsPassword ? (
+            <div className="space-y-1">
+              <label htmlFor="password" className="text-sm text-white/60">
+                Password
+              </label>
+              <input
+                id="password"
+                name="password"
+                type="password"
+                autoComplete={mode === "signup" ? "new-password" : "current-password"}
+                value={password}
+                onChange={updateField(setPassword, "password")}
+                // Optional on signup by definition — required would defeat the
+                // point of offering it.
+                required={mode === "login"}
+                aria-invalid={!!fieldErrors.password}
+                aria-describedby={fieldErrors.password ? "password-error" : undefined}
+                className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.password ? "border-red-400/70" : "border-white/20"}`}
+              />
+              {fieldErrors.password && (
+                <p id="password-error" role="alert" className="text-sm text-red-400">
+                  {fieldErrors.password}
+                </p>
+              )}
+              {mode === "signup" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWantsPassword(false);
+                    setPassword("");
+                    setFieldErrors((prev) => {
+                      const next = { ...prev };
+                      delete next.password;
+                      return next;
+                    });
+                  }}
+                  className="text-xs text-white/50 underline-offset-2 hover:underline"
+                >
+                  Never mind — don&apos;t set one
+                </button>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setWantsPassword(true)}
+              className="text-xs text-white/50 underline-offset-2 hover:underline"
+            >
+              Set a password (optional)
+            </button>
+          )}
+
+          {mode === "login" && (
+            linkSent ? (
+              <p className="text-sm text-white/60">
+                If that account exists, we&apos;ve sent a sign-in link to its email.
+                Open it on this device and your card will still be waiting.
               </p>
-            )}
-          </div>
-
-          {mode === "signup" && (
-            <>
-              <div className="space-y-1">
-                <label htmlFor="email" className="text-sm text-white/60">
-                  Email
-                </label>
-                <input
-                  id="email"
-                  name="email"
-                  type="email"
-                  autoComplete="email"
-                  value={email}
-                  onChange={updateField(setEmail, "email")}
-                  required
-                  aria-invalid={!!fieldErrors.email}
-                  aria-describedby={fieldErrors.email ? "email-error" : undefined}
-                  className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.email ? "border-red-400/70" : "border-white/20"}`}
-                />
-                {fieldErrors.email && (
-                  <p id="email-error" role="alert" className="text-sm text-red-400">
-                    {fieldErrors.email}
-                  </p>
-                )}
-              </div>
-
-              <div className="space-y-1">
-                <label htmlFor="phoneNumber" className="text-sm text-white/60">
-                  Phone Number
-                </label>
-                <input
-                  id="phoneNumber"
-                  name="phoneNumber"
-                  type="tel"
-                  autoComplete="tel"
-                  placeholder="5551234567"
-                  value={phoneNumber}
-                  onChange={updateField(setPhoneNumber, "phoneNumber")}
-                  required
-                  aria-invalid={!!fieldErrors.phoneNumber}
-                  aria-describedby={fieldErrors.phoneNumber ? "phoneNumber-error" : undefined}
-                  className={`w-full rounded-lg border bg-white/10 px-3 py-2.5 text-base outline-none focus:border-white/50 ${fieldErrors.phoneNumber ? "border-red-400/70" : "border-white/20"}`}
-                />
-                {fieldErrors.phoneNumber && (
-                  <p id="phoneNumber-error" role="alert" className="text-sm text-red-400">
-                    {fieldErrors.phoneNumber}
-                  </p>
-                )}
-              </div>
-            </>
+            ) : (
+              <button
+                type="button"
+                onClick={sendSignInLink}
+                disabled={linkSending}
+                className="text-xs text-white/50 underline-offset-2 hover:underline disabled:opacity-50"
+              >
+                {linkSending ? "Sending..." : "Forgot it, or never set one? Email me a sign-in link"}
+              </button>
+            )
           )}
 
           {error && <p className="text-sm text-red-400">{error}</p>}

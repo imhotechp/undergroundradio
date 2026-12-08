@@ -207,6 +207,28 @@ class MeView(APIView):
 # just without forcing a re-login through a username/password form first.
 # Reuses the caller's existing access token (no need to mint a new one) as
 # the one handed to mp3juug.com.
+#. Resolves what someone typed into a login or password-reset box to a user.
+#. Signup only requires an email now (see AccountSerializer), and a fan who
+#. never chose a username has no idea what theirs is — it was derived from
+#. their address. So anything containing '@' is looked up by email, and
+#. everything else by username, which keeps every existing username login
+#. working untouched.
+#.
+#. Email is not unique at the database level (AbstractUser doesn't make it so,
+#. and adding the constraint needs an audit of existing rows first), so
+#. duplicates from before signup checked for them are still possible. order_by
+#. makes the choice deterministic rather than whatever the planner returns.
+def user_for_identifier(identifier):
+    if not isinstance(identifier, str):
+        return None
+    cleaned = identifier.strip().lower()
+    if not cleaned:
+        return None
+    if '@' in cleaned:
+        return User.objects.filter(email__iexact=cleaned).order_by('pk').first()
+    return User.objects.filter(username=cleaned).first()
+
+
 class TokenRedeemView(APIView):
     @retry_on_db_connection_error
     def post(self, request):
@@ -245,7 +267,12 @@ class AccountView(APIView):
         try:
             user = serializer.save()
         except IntegrityError:
-            return Response({'errors': {'username': 'That username is already taken.'}}, status=400)
+            # Only reachable for a username the caller actually typed —
+            # AccountSerializer.create retries a derived one with a random
+            # suffix rather than surfacing a name nobody chose.
+            if request.data.get('username'):
+                return Response({'errors': {'username': 'That username is already taken.'}}, status=400)
+            return Response({'errors': {'email': 'Could not create that account. Try again.'}}, status=400)
         jwt = RefreshToken.for_user(user)
         refresh_token = str(jwt)
         access_token = str(jwt.access_token)
@@ -276,7 +303,7 @@ class LoginView(APIView):
         # constraints that could lock out a legitimate account with a
         # shorter-than-8-char password predating that rule) — this only
         # guards the type.
-        username_raw = request.data.get("username")
+        username_raw = request.data.get("username") or request.data.get("email")
         password = request.data.get("password")
         if not isinstance(username_raw, str) or not isinstance(password, str):
             return Response({'error': 'Invalid credentials'}, status=401)
@@ -285,9 +312,19 @@ class LoginView(APIView):
         # this, a mismatched case (e.g. a mobile keyboard auto-capitalizing the
         # first letter) looks exactly like a wrong password from the user's side.
         username = username_raw.strip().lower()
+        # An email in this box resolves to the account's actual username, which
+        # is what authenticate() needs. Same generic 401 if it matches nothing,
+        # so this doesn't become an address oracle.
+        if '@' in username:
+            found = user_for_identifier(username)
+            username = found.username if found else username
         token = request.query_params.get('token')
         user = authenticate(username=username, password=password)
         if not user:
+            # An account created without a password has an unusable one, so
+            # check_password always fails here no matter what was typed. The
+            # emailed link from /password-reset/ is how they get in, and the
+            # frontend offers it alongside this error.
             return Response({'error': 'Invalid credentials'}, status=401)
         if not user.is_active:
             return Response({'error': 'User is inactive'}, status=401)
@@ -311,32 +348,50 @@ class PasswordResetRequestView(APIView):
     throttle_scope = 'auth'
 
     def post(self, request):
-        username_raw = request.data.get('username')
-        # Treated the same as "no username given" (below) rather than
-        # crashing on .strip() — request.data can hold any JSON type, and
-        # this endpoint's whole point is responding identically either way.
-        username = username_raw.strip().lower() if isinstance(username_raw, str) else ''
-        if username:
-            user = User.objects.filter(username=username).first()
-            if user and user.email:
-                uid = urlsafe_base64_encode(force_bytes(user.pk))
-                token = default_token_generator.make_token(user)
-                reset_link = f'https://undergroundradio.us/reset-password?uid={uid}&token={token}'
-                try:
-                    send_mail(
-                        subject='Reset your Underground Radio password',
-                        message=(
+        # Either box: a username, or the email the account was created with.
+        # Anything that isn't a string is treated the same as nothing given
+        # rather than crashing on .strip() — request.data can hold any JSON
+        # type, and this endpoint's whole point is responding identically
+        # either way.
+        identifier = request.data.get('username')
+        if not isinstance(identifier, str) or not identifier.strip():
+            identifier = request.data.get('email')
+        user = user_for_identifier(identifier)
+        if user and user.email:
+            uid = urlsafe_base64_encode(force_bytes(user.pk))
+            token = default_token_generator.make_token(user)
+            reset_link = f'https://undergroundradio.us/reset-password?uid={uid}&token={token}'
+            # For an account signed up without a password this link isn't a
+            # reset, it's the way in — and telling someone their password was
+            # "reset" when they never had one is just confusing. The token
+            # itself works the same either way: make_token hashes the password
+            # field, and an unusable password is still a value to hash.
+            first_time = not user.has_usable_password()
+            try:
+                send_mail(
+                    subject=(
+                        'Sign in to Underground Radio' if first_time
+                        else 'Reset your Underground Radio password'
+                    ),
+                    message=(
+                        (
+                            f'Hey {user.username}, here is your sign-in link. '
+                            f'It also lets you set a password, if you want one:'
+                            f'\n\n{reset_link}\n\n'
+                            "If you didn't ask for this, you can ignore this email."
+                        ) if first_time else (
                             f'Hey {user.username}, someone requested a password reset '
                             f'for your account. If this was you, reset it here:\n\n'
                             f'{reset_link}\n\n'
                             "If you didn't request this, you can ignore this email."
-                        ),
-                        from_email=settings.DEFAULT_FROM_EMAIL,
-                        recipient_list=[user.email],
-                        fail_silently=False,
-                    )
-                except Exception as e:
-                    print('send_password_reset_email failed:', e, flush=True)
+                        )
+                    ),
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    recipient_list=[user.email],
+                    fail_silently=False,
+                )
+            except Exception as e:
+                print('send_password_reset_email failed:', e, flush=True)
 
         return Response({'detail': 'If that account exists, a reset link has been sent.'})
 

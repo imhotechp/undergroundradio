@@ -41,11 +41,12 @@ export default function ForgotPasswordPage() {
         ) : (
           <form onSubmit={handleSubmit} className="space-y-5">
             <p className="text-sm text-white/60">
-              Enter your username and we&apos;ll email you a link to reset your password.
+              Enter your email or username and we&apos;ll send you a link. If you
+              signed up without a password, this is how you set one.
             </p>
             <div className="space-y-1">
               <label htmlFor="username" className="text-sm text-white/60">
-                Username
+                Email or username
               </label>
               <input
                 id="username"

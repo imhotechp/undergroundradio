@@ -110,12 +110,14 @@ async function apiFetch(path: string, options: RequestInit = {}) {
   return response.json();
 }
 
-export async function login(username: string, password: string, token?: string) {
+// `identifier` is a username or the email the account was created with —
+// LoginView resolves an address to its username before authenticating.
+export async function login(identifier: string, password: string, token?: string) {
   const query = token ? `?token=${encodeURIComponent(token)}` : "";
   const response = await fetch(`${API_BASE_URL}/login/${query}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({ username: identifier, password }),
   });
   const body = await response.json().catch(() => null);
   if (!response.ok) {
@@ -125,23 +127,19 @@ export async function login(username: string, password: string, token?: string) 
   return body;
 }
 
-export async function signup(
-  username: string,
-  password: string,
-  email: string,
-  phoneNumber: string,
-  token?: string,
-) {
+// Email is the only thing required. A password is optional: without one the
+// account is created with an unusable password and gets in via the emailed
+// link from requestPasswordReset, which sets the first one. The backend
+// derives a username from the address, so none is sent.
+export async function signup(email: string, password?: string, token?: string) {
   const query = token ? `?token=${encodeURIComponent(token)}` : "";
   const response = await fetch(`${API_BASE_URL}/musicv2/${query}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      username,
-      password,
-      email,
-      phone_number: phoneNumber,
-    }),
+    // Omitted rather than sent blank — the serializer treats a missing
+    // password and an empty one the same, but sending nothing says what is
+    // meant.
+    body: JSON.stringify(password ? { email, password } : { email }),
   });
   const body = await response.json().catch(() => null);
   if (!response.ok) {
@@ -153,11 +151,13 @@ export async function signup(
   return body;
 }
 
-export async function requestPasswordReset(username: string): Promise<{ detail: string }> {
+// Also the way into an account that never had a password: the emailed link
+// sets the first one. Takes a username or an email.
+export async function requestPasswordReset(identifier: string): Promise<{ detail: string }> {
   const response = await fetch(`${API_BASE_URL}/password-reset/`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username }),
+    body: JSON.stringify({ username: identifier }),
   });
   const body = await response.json().catch(() => null);
   if (!response.ok) {

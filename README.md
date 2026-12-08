@@ -129,6 +129,44 @@ The first should return the Next.js page; the second should return real
 `access`/`refresh` tokens (or a 401 for bad credentials — either means routing
 is working).
 
+## Running the backend tests
+
+```sh
+NEON_HOST= \
+DJANGO_SECRET_KEY=test-only \
+JWT_PRIVATE_KEY_PATH=/tmp/test_jwt_private.key \
+JWT_PUBLIC_KEY_PATH=/tmp/test_jwt_public.key \
+  ./manage.py test myapp.tests
+```
+
+Three things in there are load-bearing:
+
+- **`myapp.tests`, not `myapp`.** Passing the app label puts `myapp/` on
+  `sys.path`, where `myapp/jwt.py` shadows **PyJWT** — simplejwt's
+  `from jwt import ExpiredSignatureError` then resolves to that file and every
+  token issue dies as a 500. Nothing imports `myapp/jwt.py` (it's a leftover
+  `test_decode` scratch helper); deleting it would remove the trap for good.
+- **`NEON_HOST=`** forces the SQLite branch in `settings.py`. `load_dotenv()`
+  does not override a variable that is already set, so this beats
+  `ug_radio_django/.env` and the real Neon database is never touched. Without
+  it the run creates and drops a `test_*` database on production Postgres.
+- **Throwaway RS256 keys**, since `SIMPLE_JWT` reads real ones from `/srv` at
+  import:
+  ```sh
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /tmp/test_jwt_private.key
+  openssl rsa -in /tmp/test_jwt_private.key -pubout -out /tmp/test_jwt_public.key
+  ```
+
+`myapp/tests.py` covers signup, sign-in and recovery: that an email alone
+creates an account, that such an account cannot be logged into with anything,
+that the emailed link is a working way in, and that every pre-existing rule
+(username/password/phone validation, the download-token hand-off, the generic
+401) still holds. The endpoints are throttled to 10/min per IP and
+`ScopedRateThrottle` counts in a cache the test runner never resets, so the
+base class clears it per test — without that the eleventh request in the file
+starts returning 429 and later tests fail for reasons unrelated to what they
+check.
+
 ## Also worth doing before going live (flagged earlier, not fixed here)
 
 - `ug_radio_django/.env` is committed to git with a real Neon Postgres password,
