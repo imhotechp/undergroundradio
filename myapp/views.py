@@ -198,6 +198,11 @@ class MeView(APIView):
             "email": user.email,
             "phone_number": user.phone_number,
             "theme": user.theme,
+            # Signup only needs an email, so an account can have no password at
+            # all. The account page needs to know in order to offer "Set a
+            # password" rather than "Change password", and to ask for the
+            # current one only when there is one.
+            "has_password": user.has_usable_password(),
         })
 
     # Partial update: each recognized top-level key is applied independently
@@ -526,6 +531,56 @@ class PasswordResetConfirmView(APIView):
         user.set_password(new_password)
         user.save(update_fields=['password'])
         return Response({'detail': 'Password reset successfully.'})
+
+
+# Sets or changes the password of the account that is already signed in.
+#
+# Signup only requires an email, so an account can exist with no usable
+# password — and until now the only way to get one was the emailed link, which
+# someone already signed in has no reason to go hunting for. They could change
+# their username here but never gain a password, which left a 30-day session
+# as the only thing between them and losing the account for good.
+#
+# An existing password has to be proved before it's replaced. This runs on a
+# live session, and a borrowed or briefly unlocked phone should not be enough
+# to take an account over. An account with no password has nothing to prove,
+# and demanding something it hasn't got would be the dead end this exists to
+# remove.
+class SetPasswordView(APIView):
+    # Default permission is IsAuthenticated (see REST_FRAMEWORK settings), so
+    # request.user below is always a real signed-in account.
+    throttle_scope = 'auth'
+
+    @retry_on_db_connection_error
+    def post(self, request):
+        new_password = request.data.get('new_password')
+        current_password = request.data.get('current_password')
+        # request.data can hold any JSON type, and a non-string would crash
+        # the hasher with an unhandled 500 instead of this clean 400.
+        if not isinstance(new_password, str) or not new_password:
+            return Response({'errors': {'new_password': 'Enter a new password.'}}, status=400)
+
+        user = request.user
+        had_password = user.has_usable_password()
+        if had_password and not (
+            isinstance(current_password, str) and user.check_password(current_password)
+        ):
+            return Response(
+                {'errors': {'current_password': 'That password is not right.'}}, status=400,
+            )
+
+        try:
+            validate_password(new_password, user=user)
+        except DjangoValidationError as e:
+            return Response({'errors': {'new_password': ' '.join(e.messages)}}, status=400)
+
+        user.set_password(new_password)
+        user.save(update_fields=['password'])
+        # Worth knowing: the reset-token generator hashes the password field,
+        # so setting one here invalidates any sign-in link still sitting in an
+        # inbox. That is the behaviour we want — the link was a way into an
+        # account with no password, and now there is one.
+        return Response({'detail': 'Password set.', 'had_password': had_password})
 
 
 # Default DRF permission is IsAuthenticated, which needs a valid access

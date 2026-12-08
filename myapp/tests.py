@@ -554,3 +554,160 @@ class PasswordlessLockoutTests(ApiTestCase):
         )
         self.assertEqual(refreshed.status_code, 200, refreshed.content)
         self.assertIn('access', refreshed.json())
+
+
+@patch('myapp.views.notify_mp3juug', nothing)
+class SetPasswordTests(ApiTestCase):
+    """A fan who signed up with just an email can change their username from
+    the account page but had no way to gain a password — the emailed link was
+    the only route, and someone already signed in has no reason to go looking
+    for it. This is that route."""
+
+    def signup(self, email='fan@example.com', password=None):
+        body = {'email': email}
+        if password:
+            body['password'] = password
+        res = self.client.post('/musicv2/', body, content_type='application/json')
+        self.assertEqual(res.status_code, 200, res.content)
+        return res.json()['access'], User.objects.get(email=email)
+
+    def set_password(self, access, body):
+        return self.client.post(
+            '/set-password/', body, content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {access}',
+        )
+
+    # --- the point ---------------------------------------------------------
+
+    def test_a_passwordless_account_can_set_its_first_password(self):
+        access, user = self.signup()
+        self.assertFalse(user.has_usable_password())
+        res = self.set_password(access, {'new_password': 'firstpassword1'})
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertFalse(res.json()['had_password'])
+        user.refresh_from_db()
+        self.assertTrue(user.has_usable_password())
+        # And it works for real, by the front door.
+        login = self.client.post(
+            '/login/', {'username': 'fan@example.com', 'password': 'firstpassword1'},
+            content_type='application/json',
+        )
+        self.assertEqual(login.status_code, 200, login.content)
+
+    def test_no_current_password_is_demanded_when_there_isnt_one(self):
+        # Asking for something the account hasn't got would be the dead end
+        # this exists to remove.
+        access, _ = self.signup()
+        self.assertEqual(self.set_password(access, {'new_password': 'firstpassword1'}).status_code, 200)
+
+    def test_the_account_page_can_tell_which_case_it_is(self):
+        access, user = self.signup()
+        me = self.client.get('/me/', HTTP_AUTHORIZATION=f'Bearer {access}')
+        self.assertEqual(me.status_code, 200, me.content)
+        self.assertIs(me.json()['has_password'], False)
+        self.set_password(access, {'new_password': 'firstpassword1'})
+        me = self.client.get('/me/', HTTP_AUTHORIZATION=f'Bearer {access}')
+        self.assertIs(me.json()['has_password'], True)
+
+    # --- changing an existing one -----------------------------------------
+
+    def test_changing_an_existing_password_needs_the_old_one(self):
+        access, _ = self.signup(password='originalpass1')
+        res = self.set_password(access, {'new_password': 'replacement99'})
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('current_password', res.json()['errors'])
+
+    def test_a_wrong_current_password_is_refused(self):
+        access, user = self.signup(password='originalpass1')
+        res = self.set_password(access, {
+            'current_password': 'notitatall9', 'new_password': 'replacement99',
+        })
+        self.assertEqual(res.status_code, 400)
+        user.refresh_from_db()
+        self.assertTrue(user.check_password('originalpass1'), 'password changed anyway')
+
+    def test_the_right_current_password_lets_it_through(self):
+        access, user = self.signup(password='originalpass1')
+        res = self.set_password(access, {
+            'current_password': 'originalpass1', 'new_password': 'replacement99',
+        })
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertTrue(res.json()['had_password'])
+        user.refresh_from_db()
+        self.assertTrue(user.check_password('replacement99'))
+
+    # --- what it refuses ---------------------------------------------------
+
+    def test_it_requires_a_signed_in_account(self):
+        self.signup()
+        res = self.client.post(
+            '/set-password/', {'new_password': 'firstpassword1'},
+            content_type='application/json',
+        )
+        self.assertIn(res.status_code, (401, 403), res.content)
+
+    def test_one_account_cannot_set_anothers_password(self):
+        # The account is taken from the token, never from the body.
+        access, _ = self.signup('a@example.com')
+        other = User.objects.create_user(username='other', email='b@example.com', password='theirpass123')
+        res = self.set_password(access, {
+            'new_password': 'hijacked123', 'username': 'other', 'email': 'b@example.com',
+        })
+        self.assertEqual(res.status_code, 200, res.content)
+        other.refresh_from_db()
+        self.assertTrue(other.check_password('theirpass123'), 'wrote to the wrong account')
+
+    def test_a_weak_password_is_refused_with_a_reason(self):
+        access, user = self.signup()
+        for weak in ['short', '12345678', 'password']:
+            res = self.set_password(access, {'new_password': weak})
+            self.assertEqual(res.status_code, 400, f'{weak!r} was accepted')
+            self.assertIn('new_password', res.json()['errors'])
+        user.refresh_from_db()
+        self.assertFalse(user.has_usable_password(), 'a weak password got through')
+
+    def test_junk_types_are_a_400_not_a_crash(self):
+        access, _ = self.signup()
+        for body in [{}, {'new_password': None}, {'new_password': []}, {'new_password': 7}, {'new_password': ''}]:
+            self.assertEqual(self.set_password(access, body).status_code, 400, body)
+
+    def test_setting_a_password_kills_an_outstanding_sign_in_link(self):
+        # The reset token hashes the password field, so a link still sitting in
+        # an inbox stops working. That is wanted: it existed because there was
+        # no password, and now there is one.
+        access, user = self.signup()
+        stale = default_token_generator.make_token(user)
+        self.set_password(access, {'new_password': 'firstpassword1'})
+        user.refresh_from_db()
+        self.assertFalse(default_token_generator.check_token(user, stale))
+
+
+class EmailLookupIndexTests(TestCase):
+    """The email lookup is on the hot path of signup, login and recovery now,
+    so it has to be an index hit rather than a scan of the user table."""
+
+    def test_the_index_exists_on_the_model(self):
+        names = [i.name for i in User._meta.indexes]
+        self.assertIn('user_email_upper_idx', names)
+
+    def test_it_matches_the_expression_postgres_will_be_given(self):
+        # Checked against Django's Postgres backend rather than by compiling a
+        # query, because this suite runs on SQLite, where iexact becomes
+        # LIKE ... ESCAPE and proves nothing about production. These two
+        # together are the match condition: the ORM emits UPPER(email) on
+        # Postgres, and the index is on UPPER(email).
+        from django.db.backends.postgresql.base import DatabaseWrapper as Postgres
+        from django.db.models.functions import Upper
+        self.assertEqual(Postgres.operators['iexact'], '= UPPER(%s)')
+        self.assertIn('UPPER', Postgres.ops_class.lookup_cast(None, 'iexact'))
+
+        index = next(i for i in User._meta.indexes if i.name == 'user_email_upper_idx')
+        self.assertEqual(len(index.expressions), 1)
+        expression = index.expressions[0]
+        self.assertIsInstance(expression, Upper)
+        self.assertEqual([c.name for c in expression.get_source_expressions()], ['email'])
+
+    def test_defining_it_did_not_drop_the_inherited_meta(self):
+        # A bare `class Meta` would silently lose AbstractUser's verbose_name.
+        self.assertEqual(str(User._meta.verbose_name), 'user')
+        self.assertEqual(str(User._meta.verbose_name_plural), 'users')

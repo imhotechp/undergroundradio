@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { getMe, updateTheme, updateUsername } from "@/app/lib/api";
+import { getMe, setPassword, updateTheme, updateUsername } from "@/app/lib/api";
 import { useAuthedData } from "@/app/lib/useAuthedData";
 import { clearTokens } from "@/app/lib/auth";
 import { FloatingPanel } from "@/app/components/library-components/FloatingPanel";
@@ -94,6 +94,128 @@ function EditableRow({
         />
       </div>
       {error && <p className="pt-1 text-right text-xs text-red-400">{error}</p>}
+    </div>
+  );
+}
+
+// Deliberately not an EditableRow: that one commits on blur, which is fine
+// for a username and wrong for a form where moving between two password boxes
+// would submit a half-filled one. Explicit Save, and the current password is
+// asked for only when there is one.
+function PasswordRow({ hasPassword }) {
+  const [open, setOpen] = useState(false);
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [done, setDone] = useState(false);
+  // Tracked locally so the row reads correctly straight after saving, without
+  // refetching the profile just to learn what we already know.
+  const [hasOne, setHasOne] = useState(hasPassword);
+
+  function close() {
+    setOpen(false);
+    setCurrent("");
+    setNext("");
+    setError("");
+  }
+
+  async function save() {
+    if (!next) {
+      setError("Enter a new password.");
+      return;
+    }
+    setError("");
+    setSaving(true);
+    try {
+      await setPassword(next, hasOne ? current : undefined);
+      setHasOne(true);
+      setDone(true);
+      close();
+    } catch (err) {
+      // The backend attaches these per field; either is worth showing as-is
+      // rather than flattened into something vaguer.
+      setError(
+        err?.fields?.current_password ??
+        err?.fields?.new_password ??
+        err?.message ??
+        "Could not save that password.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (!open) {
+    return (
+      <>
+        <SettingsRow
+          label="Password"
+          value={hasOne ? "Change" : "Not set"}
+          onClick={() => { setDone(false); setOpen(true); }}
+        />
+        {done && (
+          <p className="px-4 pb-3 text-xs text-white/50">Password saved.</p>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <div className="space-y-2 border-b border-white/5 px-4 py-3 last:border-none">
+      <span className="text-[15px] text-[var(--theme-fg)]">
+        {hasOne ? "Change password" : "Set a password"}
+      </span>
+      {!hasOne && (
+        <p className="text-xs text-white/50">
+          You signed up without one. Setting a password means you can log in
+          without waiting on an emailed link.
+        </p>
+      )}
+      {hasOne && (
+        <input
+          type="password"
+          autoComplete="current-password"
+          placeholder="Current password"
+          value={current}
+          onChange={(e) => setCurrent(e.target.value)}
+          disabled={saving}
+          className="w-full rounded-lg bg-white/10 px-3 py-2 text-sm text-[var(--theme-fg)] outline-none focus:ring-1 focus:ring-white/30"
+        />
+      )}
+      <input
+        type="password"
+        autoComplete="new-password"
+        placeholder={hasOne ? "New password" : "Password"}
+        value={next}
+        onChange={(e) => setNext(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") save();
+          if (e.key === "Escape") close();
+        }}
+        disabled={saving}
+        className="w-full rounded-lg bg-white/10 px-3 py-2 text-sm text-[var(--theme-fg)] outline-none focus:ring-1 focus:ring-white/30"
+      />
+      {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
+      <div className="flex gap-2 pt-1">
+        <button
+          type="button"
+          onClick={save}
+          disabled={saving}
+          className="rounded-lg px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+          style={{ backgroundColor: "var(--theme-accent)" }}
+        >
+          {saving ? "Saving..." : "Save"}
+        </button>
+        <button
+          type="button"
+          onClick={close}
+          disabled={saving}
+          className="rounded-lg bg-white/10 px-3 py-1.5 text-sm text-[var(--theme-fg)] disabled:opacity-50"
+        >
+          Cancel
+        </button>
+      </div>
     </div>
   );
 }
@@ -308,6 +430,7 @@ export default function AccountPage() {
           />
           <SettingsRow label="Email" value={profile.email} />
           <SettingsRow label="Phone Number" value={profile.phone_number || "Not set"} />
+          <PasswordRow hasPassword={profile.has_password !== false} />
         </SettingsGroup>
 
         <div className="px-4 pt-6">

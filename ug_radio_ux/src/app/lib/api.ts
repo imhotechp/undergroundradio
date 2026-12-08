@@ -38,6 +38,10 @@ export interface Profile {
   email: string;
   phone_number: string | null;
   theme?: Partial<ThemeColors>;
+  // False for an account created by redeeming a card without choosing a
+  // password. Decides whether the account page offers "Set a password" or
+  // "Change password", and whether it asks for the current one.
+  has_password?: boolean;
 }
 
 export class ApiError extends Error {
@@ -205,6 +209,24 @@ export async function updateTheme(theme: Partial<ThemeColors>): Promise<{ theme:
 
 export async function updateUsername(username: string): Promise<{ username: string }> {
   return apiFetch("/me/", { method: "PATCH", body: JSON.stringify({ username }) });
+}
+
+// Sets or changes the signed-in account's password. `currentPassword` is
+// required only when there already is one — an account that signed up with
+// just an email has nothing to prove, and asking for it would be the dead end
+// this exists to remove. The account comes from the session, never the body.
+export async function setPassword(
+  newPassword: string,
+  currentPassword?: string,
+): Promise<{ detail: string; had_password: boolean }> {
+  return apiFetch("/set-password/", {
+    method: "POST",
+    body: JSON.stringify(
+      currentPassword
+        ? { new_password: newPassword, current_password: currentPassword }
+        : { new_password: newPassword },
+    ),
+  });
 }
 
 // Redeems a /musicv2?token=... link using the caller's existing session,

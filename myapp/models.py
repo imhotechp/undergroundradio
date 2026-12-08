@@ -1,5 +1,6 @@
 from django.contrib.auth.models import AbstractUser
 from django.db import models
+from django.db.models.functions import Upper
 from django.conf import settings
 
 class Song(models.Model):
@@ -52,6 +53,24 @@ class User(AbstractUser):
     # (once) rather than any authenticated user being able to POST arbitrary
     # song data to their own library at will.
     pending_song_token = models.CharField(max_length=255, blank=True, null=True)
+
+    #. Inherits AbstractUser.Meta rather than replacing it — a bare `class
+    #. Meta` drops its verbose_name/verbose_name_plural and shows up as
+    #. "Change Meta options on user" in the migration. Django resets
+    #. abstract=False on an inherited Meta, so this stays a concrete model.
+    class Meta(AbstractUser.Meta):
+        #. Signup, login and password-reset all look an account up by email
+        #. now, and AbstractUser leaves `email` with no index of any kind.
+        #. Django compiles `email__iexact` on Postgres to
+        #. `UPPER("email"::text) = UPPER(%s)`, which a plain b-tree index on
+        #. the column cannot serve — so without this each of those was a
+        #. sequential scan of the whole user table. Logging in used to be an
+        #. indexed unique lookup on `username`; letting an email do the same
+        #. job is what put a scan on that path, so the index has to match the
+        #. expression the ORM actually emits.
+        indexes = [
+            models.Index(Upper('email'), name='user_email_upper_idx'),
+        ]
 
 #. Multiple users can have multiple libraries (like playlists)
 class Library(models.Model):

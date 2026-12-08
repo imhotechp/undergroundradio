@@ -167,6 +167,61 @@ base class clears it per test — without that the eleventh request in the file
 starts returning 429 and later tests fail for reasons unrelated to what they
 check.
 
+## Confirming the email index is actually used
+
+Signup, login and password-reset all look an account up by email. Migration
+0007 adds an expression index for it, because `email__iexact` compiles on
+Postgres to `UPPER("email"::text) = UPPER(%s)` and a plain index on the column
+cannot serve that. Whether the planner picks it can only be answered on the
+real table:
+
+```sh
+./manage.py dbshell -c "EXPLAIN ANALYZE SELECT id FROM myapp_user WHERE UPPER(email::text) = UPPER('someone@example.com');"
+```
+
+Want to see `Index Scan using user_email_upper_idx`. A `Seq Scan` means the
+expressions didn't match after all and every login by email is reading the
+whole table — say so rather than assuming it's fine, since the test suite runs
+on SQLite, where `iexact` becomes `LIKE ... ESCAPE` and proves nothing about
+production.
+
+On a small table Postgres may choose a seq scan simply because it is cheaper;
+that is not a failure. `SET enable_seqscan = off;` first if you want to force
+the question.
+
+While you are in there, check whether any address has more than one account —
+it decides whether the DB-level `unique` on email is safe to add:
+
+```sh
+./manage.py shell -c "
+from django.db.models import Count
+from django.db.models.functions import Lower
+from myapp.models import User
+for r in User.objects.annotate(e=Lower('email')).values('e').annotate(n=Count('id')).filter(n__gt=1):
+    print(r)
+"
+```
+
+Nothing printed means the constraint can go on. Rows mean they need merging
+first, and that logging in with that address costs one password hash per
+account on it (capped at five, see `MAX_ACCOUNTS_PER_EMAIL`).
+
+## Load testing
+
+`deploy/k6/load-test.js` covers the read-heavy authenticated endpoints —
+`/me/`, `/playlists/`, `/ground/` — and deliberately logs in once in `setup()`
+because `LoginView`/`AccountView` are throttled to 10/min per IP.
+
+So it does not exercise the auth endpoints at all, which is where the email
+lookup now lives. Re-running it after a deploy is a cheap regression check on
+the read path and nothing more; the email-lookup question is settled by the
+EXPLAIN above, not by requests per second. A load test would show you the
+symptom, one query shows you the cause.
+
+If you do want the auth endpoints under load, the script needs distinct source
+IPs (or a raised throttle) and a pool of distinct accounts — logging in
+repeatedly as one user from one IP just measures the throttle.
+
 ## Also worth doing before going live (flagged earlier, not fixed here)
 
 - `ug_radio_django/.env` is committed to git with a real Neon Postgres password,

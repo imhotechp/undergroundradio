@@ -28,6 +28,7 @@ from myapp.views import (
     TokenRefreshView,
     PasswordResetRequestView,
     PasswordResetConfirmView,
+    SetPasswordView,
 )
 
 urlpatterns = [
@@ -43,4 +44,5 @@ urlpatterns = [
     path('token/refresh/', TokenRefreshView.as_view()),
     path('password-reset/', PasswordResetRequestView.as_view()),
     path('password-reset/confirm/', PasswordResetConfirmView.as_view()),
+    path('set-password/', SetPasswordView.as_view()),
 ]
