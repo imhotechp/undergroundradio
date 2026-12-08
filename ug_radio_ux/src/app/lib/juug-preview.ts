@@ -9,9 +9,12 @@
 // Two properties of mp3juug's endpoint this file leans on:
 //   * it is read-only. Previewing a card never claims or burns it, so this is
 //     safe on mount, on a retry, and twice over under React Strict Mode.
-//   * it never returns a playable url. The audio is what the card buys, so a
-//     preview can only ever show art, titles and lengths. Don't add a play
-//     button here expecting one to arrive.
+//   * it never returns the full-length url. The audio is what the card buys.
+//     What it does return is `clipUrl`: a separate ~10s object, cut from the
+//     song at upload time, under a random key that has nothing of the song's
+//     own key in it. That one is safe to play — the limit is the file itself,
+//     not a promise the player is asked to keep — so never reach for a
+//     full-length url here, and never treat a missing clip as an error.
 
 import { formatSeconds } from "@/app/components/library-components/format";
 
@@ -29,6 +32,10 @@ export interface JuugPreviewTrack {
   title: string;
   duration: number | null; // seconds; null when the artist's upload never recorded one
   coverArt: string;
+  // Public url of a ~10s preview clip, or '' when there isn't one: anything
+  // uploaded before clips existed, or whose encode didn't happen. Renders as
+  // a track with no play button, never a broken one.
+  clipUrl: string;
 }
 
 export interface JuugPreview {
@@ -55,7 +62,12 @@ function normalizeTrack(raw: unknown): JuugPreviewTrack {
   const duration = typeof t.duration === "number" && Number.isFinite(t.duration) && t.duration > 0
     ? t.duration
     : null;
-  return { title: str(t.title), duration, coverArt: str(t.coverArt) };
+  return {
+    title: str(t.title),
+    duration,
+    coverArt: str(t.coverArt),
+    clipUrl: str(t.clipUrl),
+  };
 }
 
 function normalize(raw: unknown): JuugPreview | null {
