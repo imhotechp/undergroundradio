@@ -479,8 +479,9 @@ function MusicV2Form() {
           {mode === "login" && (
             linkSent ? (
               <p className="text-sm text-white/60">
-                If that account exists, we&apos;ve sent a sign-in link to its email.
-                Open it on this device and your card will still be waiting.
+                If that account exists, we&apos;ve sent a sign-in link to its email —
+                one per account, if the address has more than one. Open it on this
+                device and your card will still be waiting.
               </p>
             ) : (
               <button

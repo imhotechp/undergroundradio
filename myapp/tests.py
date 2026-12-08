@@ -313,3 +313,117 @@ class RecoveryTests(ApiTestCase):
             res = self.request_reset(body)
             self.assertEqual(res.status_code, 200, body)
             self.assertEqual(len(mail.outbox), 0)
+
+
+@patch('myapp.views.notify_mp3juug', nothing)
+class SeveralAccountsOnOneEmailTests(ApiTestCase):
+    """One address can carry more than one account. Signup rejects new
+    duplicates, but email is not unique in the database, so accounts made
+    before that check can share an address — and the fan who owns it has to be
+    able to reach any of them, not just the oldest."""
+
+    def setUp(self):
+        super().setUp()
+        self.older = User.objects.create_user(
+            username='older', email='fan@example.com', password='olderpass123',
+        )
+        self.newer = User.objects.create_user(
+            username='newer', email='FAN@Example.com', password='newerpass123',
+        )
+
+    def login(self, body):
+        return self.client.post('/login/', body, content_type='application/json')
+
+    def request_link(self, body):
+        return self.client.post('/password-reset/', body, content_type='application/json')
+
+    # --- signing in --------------------------------------------------------
+
+    def test_the_email_reaches_whichever_account_the_password_belongs_to(self):
+        # Before this, only the lowest-pk account was reachable by email and
+        # the other one answered 401 to its own correct password.
+        self.assertEqual(self.login({'username': 'fan@example.com', 'password': 'olderpass123'}).status_code, 200)
+        self.assertEqual(self.login({'username': 'fan@example.com', 'password': 'newerpass123'}).status_code, 200)
+
+    def test_each_username_still_works_on_its_own(self):
+        self.assertEqual(self.login({'username': 'older', 'password': 'olderpass123'}).status_code, 200)
+        self.assertEqual(self.login({'username': 'newer', 'password': 'newerpass123'}).status_code, 200)
+
+    def test_a_password_belonging_to_neither_is_still_rejected(self):
+        self.assertEqual(self.login({'username': 'fan@example.com', 'password': 'neitherpass1'}).status_code, 401)
+
+    def test_a_password_is_not_honoured_across_accounts(self):
+        # 'newerpass123' must log into newer, never into older. Asserted via
+        # the token's subject rather than the status code, which is 200 either
+        # way.
+        res = self.login({'username': 'fan@example.com', 'password': 'newerpass123'})
+        self.assertEqual(res.status_code, 200)
+        from rest_framework_simplejwt.tokens import AccessToken
+        self.assertEqual(AccessToken(res.json()['access'])['user_id'], str(self.newer.pk))
+
+    # --- the emailed picker -----------------------------------------------
+
+    def test_one_email_arrives_listing_every_account(self):
+        self.request_link({'username': 'fan@example.com'})
+        self.assertEqual(len(mail.outbox), 1, 'should be one email, not one per account')
+        body = mail.outbox[0].body
+        self.assertIn('older', body)
+        self.assertIn('newer', body)
+        self.assertEqual(body.count('reset-password?uid='), 2, 'each account needs its own link')
+        self.assertEqual(mail.outbox[0].to, ['fan@example.com'])
+
+    def test_each_link_opens_its_own_account(self):
+        self.request_link({'username': 'fan@example.com'})
+        body = mail.outbox[0].body
+        import re
+        pairs = re.findall(r'reset-password\?uid=([^&]+)&token=(\S+)', body)
+        self.assertEqual(len(pairs), 2)
+        reached = set()
+        for uid, token in pairs:
+            res = self.client.post(
+                '/password-reset/confirm/',
+                {'uid': uid, 'token': token, 'new_password': 'freshpassword9'},
+                content_type='application/json',
+            )
+            self.assertEqual(res.status_code, 200, res.content)
+            reached.add(uid)
+        self.assertEqual(len(reached), 2, 'both links pointed at the same account')
+        # Both accounts now take the new password, each via its own link.
+        for name in ['older', 'newer']:
+            self.assertEqual(
+                self.login({'username': name, 'password': 'freshpassword9'}).status_code, 200,
+            )
+
+    def test_a_username_still_gets_just_its_own_link(self):
+        self.request_link({'username': 'newer'})
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].body.count('reset-password?uid='), 1)
+
+    def test_the_response_still_reveals_nothing(self):
+        many = self.request_link({'username': 'fan@example.com'})
+        none = self.request_link({'username': 'nobody@example.com'})
+        self.assertEqual(many.json(), none.json())
+        self.assertEqual(many.status_code, none.status_code)
+
+    def test_a_new_signup_on_that_address_is_still_refused(self):
+        res = self.client.post(
+            '/musicv2/', {'email': 'fan@example.com'}, content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(User.objects.count(), 2, 'a third account was created')
+
+    def test_the_number_of_accounts_tried_is_capped(self):
+        from myapp.views import MAX_ACCOUNTS_PER_EMAIL, users_for_identifier
+        for i in range(MAX_ACCOUNTS_PER_EMAIL + 4):
+            User.objects.create_user(username=f'extra{i}', email='fan@example.com', password='x')
+        # Each candidate costs a password hash on login and a line in the
+        # email, so the list must not grow without bound.
+        self.assertEqual(len(users_for_identifier('fan@example.com')), MAX_ACCOUNTS_PER_EMAIL)
+
+    def test_a_passwordless_account_sharing_an_address_is_still_listed(self):
+        passwordless = User.objects.create_user(username='nopass', email='fan@example.com')
+        passwordless.set_unusable_password()
+        passwordless.save()
+        self.request_link({'username': 'fan@example.com'})
+        self.assertIn('nopass', mail.outbox[0].body)
+        self.assertEqual(mail.outbox[0].body.count('reset-password?uid='), 3)

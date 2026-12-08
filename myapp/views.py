@@ -207,26 +207,37 @@ class MeView(APIView):
 # just without forcing a re-login through a username/password form first.
 # Reuses the caller's existing access token (no need to mint a new one) as
 # the one handed to mp3juug.com.
-#. Resolves what someone typed into a login or password-reset box to a user.
-#. Signup only requires an email now (see AccountSerializer), and a fan who
-#. never chose a username has no idea what theirs is — it was derived from
-#. their address. So anything containing '@' is looked up by email, and
-#. everything else by username, which keeps every existing username login
-#. working untouched.
+#. One email address can have more than one account on it. Email is not unique
+#. at the database level — AbstractUser doesn't make it so, and adding the
+#. constraint needs an audit of existing rows first — so accounts created
+#. before signup started rejecting duplicates can share an address.
 #.
-#. Email is not unique at the database level (AbstractUser doesn't make it so,
-#. and adding the constraint needs an audit of existing rows first), so
-#. duplicates from before signup checked for them are still possible. order_by
-#. makes the choice deterministic rather than whatever the planner returns.
-def user_for_identifier(identifier):
+#. Everything that takes a typed identifier therefore works on a LIST. Picking
+#. just the first match meant a second account on an address was reachable
+#. only by its username, which is precisely the thing a fan who never chose
+#. one doesn't know.
+#.
+#. Anything containing '@' is looked up by email, everything else by username,
+#. which leaves every existing username login untouched. Ordered by pk so the
+#. result is stable rather than whatever the planner returns.
+#.
+#. Capped because each candidate costs a password hash in LoginView below, and
+#. an uncapped list would let one address with many accounts turn a single
+#. login attempt into a lot of work. Five is far above anything real.
+MAX_ACCOUNTS_PER_EMAIL = 5
+
+
+def users_for_identifier(identifier):
     if not isinstance(identifier, str):
-        return None
+        return []
     cleaned = identifier.strip().lower()
     if not cleaned:
-        return None
+        return []
     if '@' in cleaned:
-        return User.objects.filter(email__iexact=cleaned).order_by('pk').first()
-    return User.objects.filter(username=cleaned).first()
+        found = User.objects.filter(email__iexact=cleaned).order_by('pk')
+    else:
+        found = User.objects.filter(username=cleaned)
+    return list(found[:MAX_ACCOUNTS_PER_EMAIL])
 
 
 class TokenRedeemView(APIView):
@@ -312,14 +323,20 @@ class LoginView(APIView):
         # this, a mismatched case (e.g. a mobile keyboard auto-capitalizing the
         # first letter) looks exactly like a wrong password from the user's side.
         username = username_raw.strip().lower()
-        # An email in this box resolves to the account's actual username, which
-        # is what authenticate() needs. Same generic 401 if it matches nothing,
-        # so this doesn't become an address oracle.
-        if '@' in username:
-            found = user_for_identifier(username)
-            username = found.username if found else username
         token = request.query_params.get('token')
-        user = authenticate(username=username, password=password)
+        if '@' in username:
+            # authenticate() needs a username, and one address can have several.
+            # Try each until the password fits, so a fan gets into whichever of
+            # their accounts the password belongs to rather than only the
+            # oldest. Reveals nothing: the response below is the same generic
+            # 401 whether the address is unknown or the password is wrong.
+            user = None
+            for candidate in users_for_identifier(username):
+                user = authenticate(username=candidate.username, password=password)
+                if user:
+                    break
+        else:
+            user = authenticate(username=username, password=password)
         if not user:
             # An account created without a password has an unusable one, so
             # check_password always fails here no matter what was typed. The
@@ -356,38 +373,72 @@ class PasswordResetRequestView(APIView):
         identifier = request.data.get('username')
         if not isinstance(identifier, str) or not identifier.strip():
             identifier = request.data.get('email')
-        user = user_for_identifier(identifier)
-        if user and user.email:
-            uid = urlsafe_base64_encode(force_bytes(user.pk))
-            token = default_token_generator.make_token(user)
-            reset_link = f'https://undergroundradio.us/reset-password?uid={uid}&token={token}'
-            # For an account signed up without a password this link isn't a
-            # reset, it's the way in — and telling someone their password was
-            # "reset" when they never had one is just confusing. The token
-            # itself works the same either way: make_token hashes the password
-            # field, and an unusable password is still a value to hash.
-            first_time = not user.has_usable_password()
+        users = [u for u in users_for_identifier(identifier) if u.email]
+        if users:
+            # One email, one link per account, each labelled with its username.
+            #
+            # The choice is offered IN the email rather than on the page on
+            # purpose. A picker on the page would tell anyone who types an
+            # address which accounts live on it; sending the list to the
+            # address itself discloses nothing, because whoever opens it
+            # already controls the mailbox. The endpoint's answer stays
+            # identical either way, which is what keeps it from being an
+            # account oracle.
+            links = []
+            for user in users:
+                uid = urlsafe_base64_encode(force_bytes(user.pk))
+                token = default_token_generator.make_token(user)
+                links.append((
+                    user,
+                    f'https://undergroundradio.us/reset-password?uid={uid}&token={token}',
+                ))
+
+            # "Reset" is the wrong word for an account that never had a
+            # password — this link is simply the way in, and it sets the first
+            # one. The token works the same either way: make_token hashes the
+            # password field, and an unusable password is still a value to
+            # hash.
+            any_first_time = any(not u.has_usable_password() for u, _ in links)
+
+            if len(links) == 1:
+                user, link = links[0]
+                body = (
+                    (
+                        f'Hey {user.username}, here is your sign-in link. '
+                        f'It also lets you set a password, if you want one:'
+                        f'\n\n{link}\n\n'
+                        "If you didn't ask for this, you can ignore this email."
+                    ) if not user.has_usable_password() else (
+                        f'Hey {user.username}, someone requested a password reset '
+                        f'for your account. If this was you, reset it here:\n\n'
+                        f'{link}\n\n'
+                        "If you didn't request this, you can ignore this email."
+                    )
+                )
+            else:
+                listed = '\n\n'.join(
+                    f'{user.username}:\n{link}' for user, link in links
+                )
+                body = (
+                    f'This email address has {len(links)} Underground Radio '
+                    f'accounts on it. Pick the one you want and open its link '
+                    f'— each one signs you into that account, and lets you set '
+                    f'a password for it:\n\n{listed}\n\n'
+                    "If you didn't ask for this, you can ignore this email."
+                )
+
             try:
                 send_mail(
                     subject=(
-                        'Sign in to Underground Radio' if first_time
+                        'Your Underground Radio accounts' if len(links) > 1
+                        else 'Sign in to Underground Radio' if any_first_time
                         else 'Reset your Underground Radio password'
                     ),
-                    message=(
-                        (
-                            f'Hey {user.username}, here is your sign-in link. '
-                            f'It also lets you set a password, if you want one:'
-                            f'\n\n{reset_link}\n\n'
-                            "If you didn't ask for this, you can ignore this email."
-                        ) if first_time else (
-                            f'Hey {user.username}, someone requested a password reset '
-                            f'for your account. If this was you, reset it here:\n\n'
-                            f'{reset_link}\n\n'
-                            "If you didn't request this, you can ignore this email."
-                        )
-                    ),
+                    message=body,
                     from_email=settings.DEFAULT_FROM_EMAIL,
-                    recipient_list=[user.email],
+                    # Every account here shares the address, so this is one
+                    # recipient however many accounts were listed.
+                    recipient_list=[users[0].email],
                     fail_silently=False,
                 )
             except Exception as e:

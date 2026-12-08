@@ -32,7 +32,9 @@ export default function ForgotPasswordPage() {
         {sent ? (
           <>
             <p className="text-sm text-white/70">
-              If that account exists, we&apos;ve sent a password reset link to the email on file.
+              If that account exists, we&apos;ve sent a link to the email on file.
+              If the address has more than one account on it, the email lists
+              each one so you can pick.
             </p>
             <Link href="/login" className="block text-center text-sm underline" style={{ color: "var(--theme-accent)" }}>
               Back to log in
