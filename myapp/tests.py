@@ -9,6 +9,7 @@ and the only route back into such an account.
 Run with:
     ./manage.py test myapp
 """
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.tokens import default_token_generator
 from django.core import mail
@@ -427,3 +428,129 @@ class SeveralAccountsOnOneEmailTests(ApiTestCase):
         self.request_link({'username': 'fan@example.com'})
         self.assertIn('nopass', mail.outbox[0].body)
         self.assertEqual(mail.outbox[0].body.count('reset-password?uid='), 3)
+
+
+@patch('myapp.views.notify_mp3juug', nothing)
+class PasswordlessLockoutTests(ApiTestCase):
+    """An account with no password has exactly one durable key: the emailed
+    link. These cover the two things that stop a fan losing the account and the
+    card with it — that the key is actually sent, and that the session lasts
+    long enough to notice if it never arrives."""
+
+    def signup(self, email='fan@example.com', password=None):
+        body = {'email': email}
+        if password:
+            body['password'] = password
+        res = self.client.post('/musicv2/', body, content_type='application/json')
+        self.assertEqual(res.status_code, 200, res.content)
+        return res, User.objects.get(email=email)
+
+    # --- the key arrives at signup ----------------------------------------
+
+    def test_the_welcome_email_carries_a_sign_in_link(self):
+        _, user = self.signup()
+        self.assertEqual(len(mail.outbox), 1, 'should be one email, not two')
+        body = mail.outbox[0].body
+        self.assertIn('reset-password?uid=', body, 'no way back into the account')
+        self.assertEqual(mail.outbox[0].to, [user.email])
+
+    def test_that_link_actually_works(self):
+        _, user = self.signup()
+        import re
+        found = re.search(r'reset-password\?uid=([^&\s]+)&token=(\S+)', mail.outbox[0].body)
+        self.assertIsNotNone(found, 'no usable link in the welcome email')
+        uid, token = found.groups()
+        res = self.client.post(
+            '/password-reset/confirm/',
+            {'uid': uid, 'token': token, 'new_password': 'firstpassword1'},
+            content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        # The full round trip the fan would take off a card.
+        login = self.client.post(
+            '/login/', {'username': 'fan@example.com', 'password': 'firstpassword1'},
+            content_type='application/json',
+        )
+        self.assertEqual(login.status_code, 200, login.content)
+
+    def test_an_account_with_a_password_gets_no_link(self):
+        # It has a password to fall back on, so a live sign-in link sitting in
+        # an inbox forever is a liability rather than a safety net.
+        self.signup(password='chosenpassword1')
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertNotIn('reset-password?uid=', mail.outbox[0].body)
+
+    def test_signup_survives_a_broken_mail_provider(self):
+        # send_welcome_email is best-effort; the account must exist regardless.
+        with patch('myapp.views.send_mail', side_effect=RuntimeError('smtp down')):
+            res = self.client.post(
+                '/musicv2/', {'email': 'fan@example.com'}, content_type='application/json',
+            )
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(User.objects.count(), 1)
+
+    # --- the session lasts long enough to notice --------------------------
+
+    def _refresh_lifetime(self, refresh):
+        from rest_framework_simplejwt.tokens import RefreshToken
+        from datetime import datetime, timezone
+        payload = RefreshToken(refresh).payload
+        issued = datetime.fromtimestamp(payload['iat'], tz=timezone.utc)
+        expires = datetime.fromtimestamp(payload['exp'], tz=timezone.utc)
+        return expires - issued
+
+    def test_a_passwordless_session_gets_the_longer_window(self):
+        res, _ = self.signup()
+        self.assertEqual(
+            self._refresh_lifetime(res.json()['refresh']),
+            settings.PASSWORDLESS_REFRESH_TOKEN_LIFETIME,
+        )
+
+    def test_the_longer_window_is_actually_longer(self):
+        # Guards against the setting being 'fixed' to match the default and
+        # silently removing the protection.
+        self.assertGreater(
+            settings.PASSWORDLESS_REFRESH_TOKEN_LIFETIME,
+            settings.SIMPLE_JWT['REFRESH_TOKEN_LIFETIME'],
+        )
+
+    def test_an_account_with_a_password_keeps_the_normal_window(self):
+        res, _ = self.signup(password='chosenpassword1')
+        self.assertEqual(
+            self._refresh_lifetime(res.json()['refresh']),
+            settings.SIMPLE_JWT['REFRESH_TOKEN_LIFETIME'],
+        )
+
+    def test_logging_in_after_setting_a_password_gets_the_normal_window(self):
+        # The long window is a property of being passwordless, not of the
+        # account forever — once there's a password to fall back on it ends.
+        _, user = self.signup()
+        user.set_password('nowhasone123')
+        user.save()
+        res = self.client.post(
+            '/login/', {'username': 'fan@example.com', 'password': 'nowhasone123'},
+            content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(
+            self._refresh_lifetime(res.json()['refresh']),
+            settings.SIMPLE_JWT['REFRESH_TOKEN_LIFETIME'],
+        )
+
+    def test_the_access_token_is_unaffected(self):
+        res, _ = self.signup()
+        from rest_framework_simplejwt.tokens import AccessToken
+        from datetime import datetime, timezone
+        payload = AccessToken(res.json()['access']).payload
+        issued = datetime.fromtimestamp(payload['iat'], tz=timezone.utc)
+        expires = datetime.fromtimestamp(payload['exp'], tz=timezone.utc)
+        self.assertEqual(expires - issued, settings.SIMPLE_JWT['ACCESS_TOKEN_LIFETIME'])
+
+    def test_the_refresh_token_still_refreshes(self):
+        res, _ = self.signup()
+        refreshed = self.client.post(
+            '/token/refresh/', {'refresh': res.json()['refresh']},
+            content_type='application/json',
+        )
+        self.assertEqual(refreshed.status_code, 200, refreshed.content)
+        self.assertIn('access', refreshed.json())

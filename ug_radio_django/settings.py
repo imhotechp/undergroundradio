@@ -27,6 +27,15 @@ SIMPLE_JWT = {
     "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
 }
 
+# An account created without a password (see AccountSerializer) has nothing but
+# the emailed link to get back in, so the refresh window is also the window in
+# which a fan can still notice they mistyped their address — while they still
+# have a working session and the songs in front of them. One day is not enough
+# for that; a day later the account and the card are simply gone. Applies only
+# to those accounts, and only until they set a password, after which
+# REFRESH_TOKEN_LIFETIME above takes over again.
+PASSWORDLESS_REFRESH_TOKEN_LIFETIME = timedelta(days=30)
+
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 

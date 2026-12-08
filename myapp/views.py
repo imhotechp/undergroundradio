@@ -83,15 +83,64 @@ def notify_mp3juug(token, username, email, access_token):
         print('notify_mp3juug failed:', e, flush=True)
 
 
+def sign_in_link(user):
+    """A single-use link that signs this account in and lets it set a password.
+    Django's reset machinery, used for both jobs: the token hashes the password
+    field, and an unusable password is still a value to hash, so it works for
+    an account that has never had one."""
+    uid = urlsafe_base64_encode(force_bytes(user.pk))
+    token = default_token_generator.make_token(user)
+    return f'https://undergroundradio.us/reset-password?uid={uid}&token={token}'
+
+
+def tokens_for(user):
+    """The access/refresh pair, as (access, refresh) strings.
+
+    One place on purpose: the longer refresh window for a passwordless account
+    is a rule about the account, not about which endpoint issued the token, and
+    splitting it across the two call sites is how it would quietly stop
+    applying to one of them. Refresh tokens aren't rotated
+    (ROTATE_REFRESH_TOKENS is false), so the expiry set here is the one that
+    lasts — refreshing hands back a new access token and keeps this refresh
+    token."""
+    jwt = RefreshToken.for_user(user)
+    if not user.has_usable_password():
+        jwt.set_exp(lifetime=settings.PASSWORDLESS_REFRESH_TOKEN_LIFETIME)
+    # After set_exp, so the encoded refresh token carries the longer window.
+    # The access token sets its own expiry from ACCESS_TOKEN_LIFETIME either
+    # way and is unaffected.
+    return str(jwt.access_token), str(jwt)
+
+
 def send_welcome_email(user):
     """Best-effort account-creation confirmation — a slow or broken email
-    provider must never block or break the signup response."""
+    provider must never block or break the signup response.
+
+    For an account with no password this is also the only durable key to it:
+    the session in the browser will lapse, and there is no password to fall
+    back on. The link goes in the welcome email rather than a second message
+    because this one already sends and said nothing actionable, so a fan ends
+    up with a way back in at no extra cost to them or to our send volume.
+
+    It does not verify the address — a mistyped one is accepted by SMTP and
+    bounces later, and nothing here learns. It means a CORRECT address always
+    has a way back."""
+    passwordless = not user.has_usable_password()
     try:
         send_mail(
             subject='Welcome to Underground Radio',
             message=(
-                f'Hey {user.username}, your account is ready.\n\n'
-                'Start streaming at https://undergroundradio.us/home'
+                (
+                    f'Hey {user.username}, your account is ready.\n\n'
+                    f'Start streaming at https://undergroundradio.us/home\n\n'
+                    f'Keep this email. You signed up without a password, so '
+                    f'this link is how you get back into your account on '
+                    f'another device — it also lets you set a password, if you '
+                    f'want one:\n\n{sign_in_link(user)}'
+                ) if passwordless else (
+                    f'Hey {user.username}, your account is ready.\n\n'
+                    'Start streaming at https://undergroundradio.us/home'
+                )
             ),
             from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[user.email],
@@ -284,9 +333,7 @@ class AccountView(APIView):
             if request.data.get('username'):
                 return Response({'errors': {'username': 'That username is already taken.'}}, status=400)
             return Response({'errors': {'email': 'Could not create that account. Try again.'}}, status=400)
-        jwt = RefreshToken.for_user(user)
-        refresh_token = str(jwt)
-        access_token = str(jwt.access_token)
+        access_token, refresh_token = tokens_for(user)
 
         send_welcome_email(user)
 
@@ -345,9 +392,7 @@ class LoginView(APIView):
             return Response({'error': 'Invalid credentials'}, status=401)
         if not user.is_active:
             return Response({'error': 'User is inactive'}, status=401)
-        jwt = RefreshToken.for_user(user)
-        refresh_token = str(jwt)
-        access_token = str(jwt.access_token)
+        access_token, refresh_token = tokens_for(user)
 
         if token:
             user.pending_song_token = token
@@ -384,14 +429,7 @@ class PasswordResetRequestView(APIView):
             # already controls the mailbox. The endpoint's answer stays
             # identical either way, which is what keeps it from being an
             # account oracle.
-            links = []
-            for user in users:
-                uid = urlsafe_base64_encode(force_bytes(user.pk))
-                token = default_token_generator.make_token(user)
-                links.append((
-                    user,
-                    f'https://undergroundradio.us/reset-password?uid={uid}&token={token}',
-                ))
+            links = [(user, sign_in_link(user)) for user in users]
 
             # "Reset" is the wrong word for an account that never had a
             # password — this link is simply the way in, and it sets the first
