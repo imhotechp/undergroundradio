@@ -176,8 +176,17 @@ cannot serve that. Whether the planner picks it can only be answered on the
 real table:
 
 ```sh
-./manage.py dbshell -c "EXPLAIN ANALYZE SELECT id FROM myapp_user WHERE UPPER(email::text) = UPPER('someone@example.com');"
+./manage.py shell -c "
+from django.db import connection
+with connection.cursor() as c:
+    c.execute(\"EXPLAIN ANALYZE SELECT id FROM myapp_user WHERE UPPER(email::text) = UPPER('someone@example.com')\")
+    for row in c.fetchall(): print(row[0])
+"
 ```
+
+(`dbshell` passes unrecognized arguments through to `psql`, so its `-c` has to
+be written `dbshell -- -c "..."`. Going through `shell` avoids needing the
+`psql` binary on the box at all.)
 
 Want to see `Index Scan using user_email_upper_idx`. A `Seq Scan` means the
 expressions didn't match after all and every login by email is reading the
