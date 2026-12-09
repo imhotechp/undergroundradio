@@ -175,6 +175,9 @@ class PlaylistsView(APIView):
             {
                 "id": library.pk,
                 "name": library.name,
+                # The page offers "revert" only when there is something to
+                # revert to, and only when it differs from the current name.
+                "original_name": library.original_name,
                 "coverArt": library.coverArt,
                 "song_count": library.song_count,
             }
@@ -183,11 +186,63 @@ class PlaylistsView(APIView):
         return Response(data)
 
 
+MAX_PLAYLIST_NAME = 60
+
+
+def clean_playlist_name(value):
+    """'' for anything unusable, so callers can treat falsy as "no name".
+    Collapses whitespace because a name is displayed, and a tab or a run of
+    spaces pasted from a tracklist shouldn't reach the page."""
+    if not isinstance(value, str):
+        return ''
+    return ' '.join(value.split())[:MAX_PLAYLIST_NAME]
+
+
 class PlaylistDetailView(APIView):
     def get(self, request, pk):
         library = get_object_or_404(Library, pk=pk, username=request.user)
         serializer = SongSerializer(library.song.all(), many=True)
-        return Response({"id": library.pk, "name": library.name, "songs": serializer.data})
+        return Response({
+            "id": library.pk,
+            "name": library.name,
+            "original_name": library.original_name,
+            "songs": serializer.data,
+        })
+
+    # Rename a playlist, or put the juug's original name back. Scoped by
+    # username=request.user in the lookup, so a pk belonging to someone else
+    # 404s rather than being renamed.
+    @retry_on_db_connection_error
+    def patch(self, request, pk):
+        library = get_object_or_404(Library, pk=pk, username=request.user)
+
+        if request.data.get('revert'):
+            if not library.original_name:
+                return Response(
+                    {'error': 'This playlist has no original name to go back to.'},
+                    status=400,
+                )
+            library.name = library.original_name
+            library.save(update_fields=['name'])
+            return Response({
+                'id': library.pk, 'name': library.name,
+                'original_name': library.original_name, 'reverted': True,
+            })
+
+        if 'name' not in request.data:
+            return Response({'error': 'Send a name, or revert: true.'}, status=400)
+        name = clean_playlist_name(request.data.get('name'))
+        if not name:
+            return Response(
+                {'error': f'A playlist name must be 1 to {MAX_PLAYLIST_NAME} characters.'},
+                status=400,
+            )
+        library.name = name
+        library.save(update_fields=['name'])
+        return Response({
+            'id': library.pk, 'name': library.name,
+            'original_name': library.original_name, 'reverted': False,
+        })
 
 
 class MeView(APIView):
@@ -822,7 +877,14 @@ class LibraryView(APIView):
         # redemptions for the same user could in theory land on the same
         # number; low-risk for how infrequently this fires.)
         next_number = Library.objects.filter(username=request.user).count() + 1
-        data['name'] = f"Playlist{next_number:03d}"
+        # mp3juug sends the juug's own name (Download.name — "Name this juug"
+        # in their schema). Use it, because "Smoke Break Vol. 2" tells a fan
+        # what they just collected and "Playlist003" tells them nothing. The
+        # sequential name stays as the fallback for a delivery that carries
+        # no name, and original_name is kept so a rename can be undone.
+        juug_name = clean_playlist_name(request.data.get('juug_name'))
+        data['name'] = juug_name or f"Playlist{next_number:03d}"
+        data['original_name'] = juug_name
         serializer = LibrarySerializer(data=data)
         if serializer.is_valid():
             # User object is foreign key to library table so we include

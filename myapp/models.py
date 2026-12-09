@@ -86,5 +86,11 @@ class Library(models.Model):
     #. column stores changed. See migration 0008.
     username = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     name = models.CharField(default='Playlist001')
+    #. The juug's name as mp3juug delivered it, kept so a fan who renames a
+    #. playlist can put it back. Never written again after creation — `name`
+    #. is the mutable one. Blank on playlists created before mp3juug started
+    #. sending the name, and on any created without one, in which case there
+    #. is nothing to revert to and the UI doesn't offer it.
+    original_name = models.CharField(blank=True, default='')
     song = models.ManyToManyField(Song)
     coverArt = models.CharField(blank=True)

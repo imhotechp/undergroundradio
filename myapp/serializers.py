@@ -209,9 +209,16 @@ class LibrarySerializer(serializers.ModelSerializer):
         # LibraryView always sets this from request.user (never trusts
         # client input, for auth reasons) — but as a required field it was
         # rejecting every request that didn't also supply it, which is every
-        # request, since callers have no reason to send it. Making it
-        # optional here just stops that pointless validation failure; the
-        # view's override is what actually determines the value.
+        # request, since callers have no reason to send it.
+        #
+        # read_only, not merely optional: mp3juug's delivery payload DOES
+        # carry a `username` string, and once Library.username became a
+        # foreign key to the pk (migration 0008) that string stopped
+        # validating — "Incorrect type. Expected pk value, received str." —
+        # so every redemption came back 400 "something didnt parse right".
+        # read_only drops it from input entirely, which matches what the
+        # comment above always claimed: the view's save() override is the
+        # only thing that sets it.
         extra_kwargs = {
-            'username': {'required': False},
+            'username': {'read_only': True},
         }

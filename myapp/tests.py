@@ -873,3 +873,197 @@ class RenameWithALibraryTests(ApiTestCase):
             field.target_field.name, 'id',
             'back to targeting username — renames will break again',
         )
+
+
+@patch('myapp.views.notify_mp3juug', nothing)
+class PlaylistNamingTests(ApiTestCase):
+    """A redeemed card used to land as "Playlist001", which tells a fan
+    nothing about what they just collected. mp3juug knows the juug's name
+    (Download.name) and now sends it, so the playlist carries it — and since
+    a fan may want their own name for it, renaming is allowed and the
+    delivered name is kept so they can put it back."""
+
+    def signup(self, email='fan@example.com'):
+        res = self.client.post(
+            '/musicv2/', {'email': email}, content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        return res.json()['access'], User.objects.get(email__iexact=email)
+
+    def deliver(self, access, user, juug_name=None, songs=('track one', 'track two')):
+        user.pending_song_token = 'tok123'
+        user.save(update_fields=['pending_song_token'])
+        payload = {
+            'artist_name': 'Someone',
+            'email': 'artist@example.com',
+            'username': user.username,
+            'song': list(songs),
+            'url': [f'https://cdn.example.com/{i}.mp3' for i in range(len(songs))],
+            'duration': ['00:03:00'] * len(songs),
+            'coverArt': ['https://cdn.example.com/cover.jpg'] * len(songs),
+            'token': 'tok123',
+        }
+        if juug_name is not None:
+            payload['juug_name'] = juug_name
+        return self.client.post(
+            '/add/', payload, content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {access}',
+        )
+
+    def patch_playlist(self, access, pk, body):
+        return self.client.patch(
+            f'/playlists/{pk}/', body, content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {access}',
+        )
+
+    # --- naming on delivery ------------------------------------------------
+
+    def test_the_juug_name_becomes_the_playlist_name(self):
+        access, user = self.signup()
+        res = self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        self.assertEqual(res.status_code, 200, res.content)
+        lib = Library.objects.get(username=user)
+        self.assertEqual(lib.name, 'Smoke Break Vol 2')
+
+    def test_the_delivered_name_is_kept_separately(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        lib = Library.objects.get(username=user)
+        self.assertEqual(lib.original_name, 'Smoke Break Vol 2')
+
+    def test_a_delivery_with_no_name_still_gets_the_numbered_fallback(self):
+        access, user = self.signup()
+        self.deliver(access, user)
+        lib = Library.objects.get(username=user)
+        self.assertEqual(lib.name, 'Playlist001')
+        self.assertEqual(lib.original_name, '', 'nothing to revert to, so it must stay blank')
+
+    def test_a_blank_or_whitespace_name_falls_back_too(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='   ')
+        self.assertEqual(Library.objects.get(username=user).name, 'Playlist001')
+
+    def test_a_junk_type_for_the_name_does_not_break_the_delivery(self):
+        # mp3juug is the only caller, but a delivery must never 500 over a
+        # cosmetic field — the fan's music is on the line.
+        access, user = self.signup()
+        res = self.deliver(access, user, juug_name={'not': 'a string'})
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(Library.objects.get(username=user).name, 'Playlist001')
+
+    def test_an_overlong_name_is_truncated_not_rejected(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='x' * 200)
+        self.assertEqual(len(Library.objects.get(username=user).name), 60)
+
+    def test_whitespace_inside_the_name_is_collapsed(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke    Break\tVol 2')
+        self.assertEqual(Library.objects.get(username=user).name, 'Smoke Break Vol 2')
+
+    # --- renaming ----------------------------------------------------------
+
+    def test_a_fan_can_rename_their_playlist(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        lib = Library.objects.get(username=user)
+        res = self.patch_playlist(access, lib.pk, {'name': 'my favourites'})
+        self.assertEqual(res.status_code, 200, res.content)
+        lib.refresh_from_db()
+        self.assertEqual(lib.name, 'my favourites')
+
+    def test_renaming_leaves_the_original_intact(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        lib = Library.objects.get(username=user)
+        self.patch_playlist(access, lib.pk, {'name': 'first rename'})
+        self.patch_playlist(access, lib.pk, {'name': 'second rename'})
+        lib.refresh_from_db()
+        self.assertEqual(lib.name, 'second rename')
+        self.assertEqual(lib.original_name, 'Smoke Break Vol 2', 'revert must survive repeated renames')
+
+    def test_an_empty_name_is_refused(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        lib = Library.objects.get(username=user)
+        res = self.patch_playlist(access, lib.pk, {'name': '   '})
+        self.assertEqual(res.status_code, 400)
+        lib.refresh_from_db()
+        self.assertEqual(lib.name, 'Smoke Break Vol 2', 'the old name must survive a rejected rename')
+
+    def test_a_patch_with_neither_name_nor_revert_is_refused(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        lib = Library.objects.get(username=user)
+        self.assertEqual(self.patch_playlist(access, lib.pk, {}).status_code, 400)
+
+    # --- reverting ---------------------------------------------------------
+
+    def test_revert_puts_the_juug_name_back(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        lib = Library.objects.get(username=user)
+        self.patch_playlist(access, lib.pk, {'name': 'something else'})
+        res = self.patch_playlist(access, lib.pk, {'revert': True})
+        self.assertEqual(res.status_code, 200, res.content)
+        lib.refresh_from_db()
+        self.assertEqual(lib.name, 'Smoke Break Vol 2')
+
+    def test_revert_is_refused_when_there_is_no_original(self):
+        access, user = self.signup()
+        self.deliver(access, user)
+        lib = Library.objects.get(username=user)
+        res = self.patch_playlist(access, lib.pk, {'revert': True})
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('no original name', res.json()['error'].lower())
+
+    def test_revert_can_be_done_more_than_once(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        lib = Library.objects.get(username=user)
+        for _ in range(2):
+            self.patch_playlist(access, lib.pk, {'name': 'temp'})
+            self.patch_playlist(access, lib.pk, {'revert': True})
+        lib.refresh_from_db()
+        self.assertEqual(lib.name, 'Smoke Break Vol 2')
+
+    # --- scoping -----------------------------------------------------------
+
+    def test_one_fan_cannot_rename_anothers_playlist(self):
+        access_a, user_a = self.signup('a@example.com')
+        self.deliver(access_a, user_a, juug_name='Theirs')
+        lib_a = Library.objects.get(username=user_a)
+        access_b, _ = self.signup('b@example.com')
+        res = self.patch_playlist(access_b, lib_a.pk, {'name': 'stolen'})
+        self.assertEqual(res.status_code, 404)
+        lib_a.refresh_from_db()
+        self.assertEqual(lib_a.name, 'Theirs')
+
+    def test_renaming_requires_being_signed_in(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        lib = Library.objects.get(username=user)
+        res = self.client.patch(
+            f'/playlists/{lib.pk}/', {'name': 'anon'}, content_type='application/json',
+        )
+        self.assertIn(res.status_code, (401, 403))
+
+    # --- what the page is given --------------------------------------------
+
+    def test_the_list_endpoint_reports_both_names(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        lib = Library.objects.get(username=user)
+        self.patch_playlist(access, lib.pk, {'name': 'mine'})
+        res = self.client.get('/playlists/', HTTP_AUTHORIZATION=f'Bearer {access}')
+        self.assertEqual(res.status_code, 200, res.content)
+        row = res.json()[0]
+        self.assertEqual(row['name'], 'mine')
+        self.assertEqual(row['original_name'], 'Smoke Break Vol 2')
+
+    def test_the_detail_endpoint_reports_both_names(self):
+        access, user = self.signup()
+        self.deliver(access, user, juug_name='Smoke Break Vol 2')
+        lib = Library.objects.get(username=user)
+        res = self.client.get(f'/playlists/{lib.pk}/', HTTP_AUTHORIZATION=f'Bearer {access}')
+        self.assertEqual(res.json()['original_name'], 'Smoke Break Vol 2')
