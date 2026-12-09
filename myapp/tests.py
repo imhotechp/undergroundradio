@@ -1067,3 +1067,169 @@ class PlaylistNamingTests(ApiTestCase):
         lib = Library.objects.get(username=user)
         res = self.client.get(f'/playlists/{lib.pk}/', HTTP_AUTHORIZATION=f'Bearer {access}')
         self.assertEqual(res.json()['original_name'], 'Smoke Break Vol 2')
+
+
+@patch('myapp.views.notify_mp3juug', nothing)
+class DeleteAccountTests(ApiTestCase):
+    """Deleting your own account, rows and all.
+
+    The reason it exists is testing: running signup and redemption end to end
+    needs a throwaway account, and without this every run burns another real
+    email address. So the thing these actually have to pin down is that the
+    same address and username are usable again afterwards, and that nothing
+    belonging to anyone else goes with them.
+    """
+
+    def signup(self, email='fan@example.com'):
+        res = self.client.post(
+            '/musicv2/', {'email': email}, content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        return res.json()['access'], User.objects.get(email=email)
+
+    def delete(self, access, body=None, query=''):
+        return self.client.delete(
+            '/me/' + query,
+            body if body is None else body,
+            content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {access}',
+        )
+
+    def a_song(self, name='track.mp3'):
+        return Song.objects.create(
+            song=name, artist_name='An Artist', email='artist@example.com',
+        )
+
+    # --- the point of it ---------------------------------------------------
+
+    def test_the_account_is_really_gone(self):
+        access, user = self.signup()
+        res = self.delete(access, {'confirm': user.username})
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertIs(res.json()['deleted'], True)
+        self.assertFalse(User.objects.filter(pk=user.pk).exists())
+
+    def test_the_same_email_can_sign_up_again_afterwards(self):
+        # The whole reason for the feature: re-run the flow on an address you
+        # own instead of inventing a new one each time.
+        access, user = self.signup('reuse@example.com')
+        self.delete(access, {'confirm': user.username})
+        again = self.client.post(
+            '/musicv2/', {'email': 'reuse@example.com'}, content_type='application/json',
+        )
+        self.assertEqual(again.status_code, 200, again.content)
+        self.assertEqual(User.objects.filter(email='reuse@example.com').count(), 1)
+
+    def test_the_username_is_freed(self):
+        # Usernames are unique, so a soft delete would leave this taken and
+        # the next signup from the same address deriving a different one.
+        access, user = self.signup()
+        taken = user.username
+        self.delete(access, {'confirm': taken})
+        self.assertFalse(User.objects.filter(username=taken).exists())
+        revived = User.objects.create_user(username=taken, email='someone@example.com')
+        self.assertEqual(revived.username, taken)
+
+    def test_the_old_access_token_stops_working(self):
+        access, user = self.signup()
+        self.delete(access, {'confirm': user.username})
+        # No blacklist app is installed, so the token is still signed and
+        # unexpired — it has to fail because the user it names is gone.
+        res = self.client.get('/me/', HTTP_AUTHORIZATION=f'Bearer {access}')
+        self.assertEqual(res.status_code, 401, res.content)
+
+    # --- what goes, and what does not --------------------------------------
+
+    def test_your_playlists_go_with_you(self):
+        access, user = self.signup()
+        lib = Library.objects.create(username=user, name='Playlist001')
+        lib.song.add(self.a_song())
+        res = self.delete(access, {'confirm': user.username})
+        self.assertEqual(res.json()['playlists_deleted'], 1)
+        self.assertFalse(Library.objects.filter(pk=lib.pk).exists())
+
+    def test_the_songs_themselves_survive(self):
+        # Song rows are the artists' uploads, deduplicated across every
+        # listener who redeemed them. Deleting the ones this account points
+        # at would take them out of other people's libraries.
+        access, user = self.signup()
+        song = self.a_song()
+        Library.objects.create(username=user, name='Mine').song.add(song)
+
+        other = User.objects.create_user(username='other', email='other@example.com')
+        other_lib = Library.objects.create(username=other, name='Theirs')
+        other_lib.song.add(song)
+
+        self.delete(access, {'confirm': user.username})
+
+        self.assertTrue(Song.objects.filter(pk=song.pk).exists(), 'a shared song was deleted')
+        self.assertTrue(User.objects.filter(pk=other.pk).exists())
+        self.assertTrue(Library.objects.filter(pk=other_lib.pk).exists())
+        self.assertEqual(list(other_lib.song.all()), [song], "another fan's library lost a song")
+
+    def test_nobody_elses_account_is_touched(self):
+        access, user = self.signup()
+        other = User.objects.create_user(username='bystander', email='by@example.com')
+        self.delete(access, {'confirm': user.username})
+        self.assertTrue(User.objects.filter(pk=other.pk).exists())
+
+    def test_one_of_several_accounts_on_an_address_goes_alone(self):
+        # Email is not unique here; production has addresses carrying dozens
+        # of accounts. Deleting by address rather than by row would wipe the
+        # lot.
+        first_access, first = self.signup('shared@example.com')
+        second = User.objects.create_user(username='second', email='shared@example.com')
+        self.delete(first_access, {'confirm': first.username})
+        self.assertFalse(User.objects.filter(pk=first.pk).exists())
+        self.assertTrue(User.objects.filter(pk=second.pk).exists())
+
+    # --- the confirmation --------------------------------------------------
+
+    def test_a_bare_delete_is_refused(self):
+        # A leaked access token, or an account page left open on a borrowed
+        # phone, must not be one request away from this.
+        access, user = self.signup()
+        res = self.delete(access, {})
+        self.assertEqual(res.status_code, 400, res.content)
+        self.assertIn('error', res.json())
+        self.assertTrue(User.objects.filter(pk=user.pk).exists())
+
+    def test_the_wrong_username_is_refused(self):
+        access, user = self.signup()
+        res = self.delete(access, {'confirm': 'somebodyelse'})
+        self.assertEqual(res.status_code, 400, res.content)
+        self.assertTrue(User.objects.filter(pk=user.pk).exists())
+
+    def test_a_non_string_confirmation_is_refused_without_crashing(self):
+        # request.data carries any JSON type; .strip() on a list would be a
+        # 500 instead of a clean 400.
+        access, user = self.signup()
+        for junk in ([], {}, 7, True, None):
+            res = self.delete(access, {'confirm': junk})
+            self.assertEqual(res.status_code, 400, f'{junk!r}: {res.content}')
+        self.assertTrue(User.objects.filter(pk=user.pk).exists())
+
+    def test_confirmation_tolerates_case_and_padding(self):
+        # Usernames are stored lowercase and a phone keyboard capitalizes the
+        # first letter, which would otherwise read as the wrong name.
+        access, user = self.signup()
+        res = self.delete(access, {'confirm': f'  {user.username.upper()} '})
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertFalse(User.objects.filter(pk=user.pk).exists())
+
+    def test_confirmation_can_come_from_the_query_string(self):
+        # A DELETE body is legal but not universally forwarded.
+        access, user = self.signup()
+        res = self.client.delete(
+            f'/me/?confirm={user.username}', HTTP_AUTHORIZATION=f'Bearer {access}',
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertFalse(User.objects.filter(pk=user.pk).exists())
+
+    def test_signed_out_callers_cannot_delete_anything(self):
+        _, user = self.signup()
+        res = self.client.delete(
+            '/me/', {'confirm': user.username}, content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 401, res.content)
+        self.assertTrue(User.objects.filter(pk=user.pk).exists())

@@ -309,6 +309,54 @@ class MeView(APIView):
 
         return Response(updated)
 
+    #. Deleting the account for real, rows and all, rather than flagging it
+    #. inactive: the point is to be able to run signup/redemption again from
+    #. the same address, and a soft delete leaves the username taken and the
+    #. old libraries attached to it.
+    #.
+    #. The username has to be typed to confirm. A bare authenticated DELETE
+    #. would make a leaked access token, or an account page left open on a
+    #. borrowed phone, one request away from destroying the account, and
+    #. there is nothing to undo it with. Asking for the password instead
+    #. would be the stronger check but doesn't work here — signup needs only
+    #. an email, so most accounts have no usable password to ask for.
+    def delete(self, request):
+        # Body or query string, for the same reason TokenRedeemView accepts
+        # both: a DELETE body is legal but not universally forwarded.
+        confirm = request.data.get('confirm') or request.query_params.get('confirm')
+        if not isinstance(confirm, str) or confirm.strip().lower() != request.user.username.lower():
+            return Response(
+                {'error': 'Type your username exactly as it appears to confirm.'},
+                status=400,
+            )
+
+        user = request.user
+        # Read before the delete — afterwards the instance is unsaved and its
+        # related manager has nothing to count.
+        playlists = Library.objects.filter(username=user).count()
+        username, email = user.username, user.email
+
+        #. Song rows are deliberately left alone. They are the artists'
+        #. uploads, deduplicated across every listener who ever redeemed
+        #. them (LibraryView reuses an existing Song rather than inserting a
+        #. second copy), so deleting the ones this account points at would
+        #. pull songs out of other people's libraries. What goes is this
+        #. account's Library rows and their song links, via CASCADE.
+        user.delete()
+
+        #. Logged because this is the one action in the app with nothing to
+        #. roll back to — if someone reports an account vanished, this line
+        #. is the only record that it was deleted on request.
+        print(
+            'account deleted: username=%r email=%r playlists=%d'
+            % (username, email, playlists),
+            flush=True,
+        )
+        # 200 with a body, not 204: the frontend's apiFetch calls
+        # response.json() unconditionally and a bodyless success would throw
+        # there, turning a completed delete into an error on screen.
+        return Response({'deleted': True, 'playlists_deleted': playlists})
+
 
 # Redeems a /musicv2?token=... link for a session that's already
 # authenticated (e.g. opened in a browser that already has another tab

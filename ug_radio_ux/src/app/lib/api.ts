@@ -232,6 +232,23 @@ export async function updateUsername(username: string): Promise<{ username: stri
   return apiFetch("/me/", { method: "PATCH", body: JSON.stringify({ username }) });
 }
 
+// Deletes the signed-in account outright — its libraries go with it, the
+// songs in them do not (those are the artists' uploads, shared with every
+// other listener who redeemed them). There is nothing to undo it with, so the
+// username has to be typed back: the backend compares it and refuses a
+// mismatch, which is the check, not just the UI asking twice.
+//
+// The caller is responsible for clearing the stored tokens afterwards. The
+// access token is already dead by then — it names a user row that no longer
+// exists — but it stays in localStorage until something removes it, and a
+// page that reads it would sit in a 401 loop.
+export async function deleteAccount(confirm: string): Promise<{
+  deleted: boolean;
+  playlists_deleted: number;
+}> {
+  return apiFetch("/me/", { method: "DELETE", body: JSON.stringify({ confirm }) });
+}
+
 // Sets or changes the signed-in account's password. `currentPassword` is
 // required only when there already is one — an account that signed up with
 // just an email has nothing to prove, and asking for it would be the dead end

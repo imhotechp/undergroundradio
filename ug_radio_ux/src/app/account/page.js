@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { getMe, setPassword, updateTheme, updateUsername } from "@/app/lib/api";
+import { deleteAccount, getMe, setPassword, updateTheme, updateUsername } from "@/app/lib/api";
 import { useAuthedData } from "@/app/lib/useAuthedData";
 import { clearTokens } from "@/app/lib/auth";
 import { FloatingPanel } from "@/app/components/library-components/FloatingPanel";
@@ -241,6 +241,103 @@ function ColorField({ label, value, onChange }) {
   );
 }
 
+// Deleting the account for good. Collapsed behind its own tap, and then
+// behind typing the username, because there is no undo and nothing to
+// restore from — the same reason the backend checks the typed name rather
+// than trusting this screen to have asked.
+function DeleteAccountRow({ username, onDeleted }) {
+  const [open, setOpen] = useState(false);
+  const [typed, setTyped] = useState("");
+  const [error, setError] = useState("");
+  const [deleting, setDeleting] = useState(false);
+
+  // Matched the way the backend matches it, so the button enables exactly
+  // when the request would be accepted.
+  const matches = typed.trim().toLowerCase() === (username ?? "").toLowerCase();
+
+  function close() {
+    setOpen(false);
+    setTyped("");
+    setError("");
+  }
+
+  async function confirm() {
+    if (!matches) return;
+    setError("");
+    setDeleting(true);
+    try {
+      await deleteAccount(typed.trim());
+      onDeleted();
+    } catch (err) {
+      setError(err?.message ?? "Could not delete the account.");
+      setDeleting(false);
+    }
+    // No finally: on success the component unmounts with the route change,
+    // and clearing `deleting` would be a setState on a gone component.
+  }
+
+  if (!open) {
+    return (
+      <div className="px-4 pt-3">
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="w-full rounded-2xl bg-white/5 py-3 text-center text-[15px] font-medium text-red-400"
+        >
+          Delete Account
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-4 mt-3 space-y-2 rounded-2xl bg-white/5 p-4">
+      <p className="text-[15px] font-medium text-red-400">Delete this account</p>
+      <p className="text-xs text-white/50">
+        Your playlists go with it and this cannot be undone. The songs
+        themselves stay with the artists who uploaded them.
+      </p>
+      <p className="text-xs text-white/50">
+        Type <span className="font-medium text-[var(--theme-fg)]">{username}</span> to confirm.
+      </p>
+      <input
+        type="text"
+        autoComplete="off"
+        autoCapitalize="none"
+        spellCheck={false}
+        placeholder={username}
+        value={typed}
+        onChange={(e) => setTyped(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && matches) confirm();
+          if (e.key === "Escape") close();
+        }}
+        disabled={deleting}
+        className="w-full rounded-lg bg-white/10 px-3 py-2 text-sm text-[var(--theme-fg)] outline-none focus:ring-1 focus:ring-white/30"
+      />
+      {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
+      <div className="flex gap-2 pt-1">
+        <button
+          type="button"
+          onClick={confirm}
+          disabled={!matches || deleting}
+          className="rounded-lg bg-red-500 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-40"
+        >
+          {deleting ? "Deleting..." : "Delete forever"}
+        </button>
+        <button
+          type="button"
+          onClick={close}
+          disabled={deleting}
+          className="rounded-lg bg-white/10 px-3 py-1.5 text-sm text-[var(--theme-fg)] disabled:opacity-50"
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function AccountPage() {
   const router = useRouter();
   const { status, data: profile, error } = useAuthedData(getMe, []);
@@ -443,6 +540,16 @@ export default function AccountPage() {
             Sign Out
           </button>
         </div>
+
+        <DeleteAccountRow
+          username={displayedUsername}
+          onDeleted={() => {
+            // Same exit as signing out: the tokens are dead either way, and
+            // every other route would bounce off a 401 on its first fetch.
+            clearTokens();
+            router.replace("/login");
+          }}
+        />
       </div>
     </FloatingPanel>
   );
