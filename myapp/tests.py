@@ -711,3 +711,60 @@ class EmailLookupIndexTests(TestCase):
         # A bare `class Meta` would silently lose AbstractUser's verbose_name.
         self.assertEqual(str(User._meta.verbose_name), 'user')
         self.assertEqual(str(User._meta.verbose_name_plural), 'users')
+
+
+@patch('myapp.views.notify_mp3juug', nothing)
+class ManyAccountsOnOneEmailTests(ApiTestCase):
+    """Production has addresses carrying dozens of accounts — 69 on one, when
+    this was written. The capped list is fine; describing it with the capped
+    number is not."""
+
+    def setUp(self):
+        super().setUp()
+        from myapp.views import MAX_ACCOUNTS_PER_EMAIL
+        self.cap = MAX_ACCOUNTS_PER_EMAIL
+        self.total = self.cap + 7
+        for i in range(self.total):
+            User.objects.create_user(
+                username=f'acct{i}', email='crowded@example.com', password=f'passphrase{i}x',
+            )
+
+    def test_the_email_states_the_true_count_not_the_capped_one(self):
+        self.client.post(
+            '/password-reset/', {'username': 'crowded@example.com'},
+            content_type='application/json',
+        )
+        body = mail.outbox[0].body
+        self.assertIn(str(self.total), body, 'reported the capped count as the total')
+        self.assertIn('oldest', body, 'did not say the list is partial')
+
+    def test_it_still_only_sends_the_capped_number_of_links(self):
+        self.client.post(
+            '/password-reset/', {'username': 'crowded@example.com'},
+            content_type='application/json',
+        )
+        self.assertEqual(mail.outbox[0].body.count('reset-password?uid='), self.cap)
+
+    def test_it_points_at_usernames_for_the_rest(self):
+        self.client.post(
+            '/password-reset/', {'username': 'crowded@example.com'},
+            content_type='application/json',
+        )
+        self.assertIn('username', mail.outbox[0].body.lower())
+
+    def test_an_address_within_the_cap_says_nothing_about_being_partial(self):
+        User.objects.create_user(username='pair1', email='pair@example.com', password='passphrase1x')
+        User.objects.create_user(username='pair2', email='pair@example.com', password='passphrase2x')
+        mail.outbox = []
+        self.client.post(
+            '/password-reset/', {'username': 'pair@example.com'},
+            content_type='application/json',
+        )
+        body = mail.outbox[0].body
+        self.assertIn('2 Underground Radio accounts', body)
+        self.assertNotIn('oldest', body)
+
+    def test_the_count_helper_is_not_capped(self):
+        from myapp.views import count_for_identifier, users_for_identifier
+        self.assertEqual(count_for_identifier('crowded@example.com'), self.total)
+        self.assertEqual(len(users_for_identifier('crowded@example.com')), self.cap)

@@ -281,17 +281,29 @@ class MeView(APIView):
 MAX_ACCOUNTS_PER_EMAIL = 5
 
 
-def users_for_identifier(identifier):
+def _accounts_matching(identifier):
     if not isinstance(identifier, str):
-        return []
+        return None
     cleaned = identifier.strip().lower()
     if not cleaned:
-        return []
+        return None
     if '@' in cleaned:
-        found = User.objects.filter(email__iexact=cleaned).order_by('pk')
-    else:
-        found = User.objects.filter(username=cleaned)
-    return list(found[:MAX_ACCOUNTS_PER_EMAIL])
+        return User.objects.filter(email__iexact=cleaned).order_by('pk')
+    return User.objects.filter(username=cleaned)
+
+
+def users_for_identifier(identifier):
+    found = _accounts_matching(identifier)
+    return [] if found is None else list(found[:MAX_ACCOUNTS_PER_EMAIL])
+
+
+def count_for_identifier(identifier):
+    """How many accounts the identifier really matches, which is not
+    len(users_for_identifier(...)) — that is capped. Production has addresses
+    carrying dozens of accounts, so a message built from the capped length
+    stated a count that was simply false."""
+    found = _accounts_matching(identifier)
+    return 0 if found is None else found.count()
 
 
 class TokenRedeemView(APIView):
@@ -462,10 +474,24 @@ class PasswordResetRequestView(APIView):
                 listed = '\n\n'.join(
                     f'{user.username}:\n{link}' for user, link in links
                 )
+                # The true count, not len(links), which is capped at
+                # MAX_ACCOUNTS_PER_EMAIL. Saying "has 5 accounts" to someone
+                # whose address carries 69 is worse than saying nothing, and
+                # addresses like that exist.
+                total = count_for_identifier(identifier)
+                preamble = (
+                    f'This email address has {total} Underground Radio '
+                    f'accounts on it'
+                )
+                if total > len(links):
+                    preamble += (
+                        f'. Here are the {len(links)} oldest — if the one you '
+                        f'want is not among them, log in with its username '
+                        f'instead'
+                    )
                 body = (
-                    f'This email address has {len(links)} Underground Radio '
-                    f'accounts on it. Pick the one you want and open its link '
-                    f'— each one signs you into that account, and lets you set '
+                    f'{preamble}. Pick the one you want and open its link — '
+                    f'each one signs you into that account, and lets you set '
                     f'a password for it:\n\n{listed}\n\n'
                     "If you didn't ask for this, you can ignore this email."
                 )
