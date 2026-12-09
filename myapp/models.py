@@ -74,7 +74,17 @@ class User(AbstractUser):
 
 #. Multiple users can have multiple libraries (like playlists)
 class Library(models.Model):
-    username = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, to_field='username')
+    #. Points at the user's primary key, NOT at `username`. It used to use
+    #. to_field='username', which meant the username string was duplicated
+    #. into every library row and protected by a foreign key — so renaming an
+    #. account that owned a playlist raised "FOREIGN KEY constraint failed",
+    #. and AccountView.patch reported that as "That username is already
+    #. taken". 141 of 153 accounts owned a library, so renaming was broken for
+    #. nearly everyone, with a message that sent them looking for a different
+    #. name. The field keeps its name so `filter(username=request.user)` and
+    #. `save(username=request.user)` still read naturally; only what the
+    #. column stores changed. See migration 0008.
+    username = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     name = models.CharField(default='Playlist001')
     song = models.ManyToManyField(Song)
     coverArt = models.CharField(blank=True)

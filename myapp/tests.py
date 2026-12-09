@@ -7,7 +7,10 @@ to get subtly wrong: a user with no usable password, a username nobody chose,
 and the only route back into such an account.
 
 Run with:
-    ./manage.py test myapp
+    ./manage.py test myapp.tests
+
+NOT `./manage.py test myapp` — that puts myapp/ on sys.path, where the dead
+myapp/jwt.py shadows PyJWT and every token-issuing view 500s.
 """
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -19,6 +22,7 @@ from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 from unittest.mock import patch
 
+from myapp.models import Library, Song
 from myapp.serializers import username_from_email
 
 User = get_user_model()
@@ -768,3 +772,104 @@ class ManyAccountsOnOneEmailTests(ApiTestCase):
         from myapp.views import count_for_identifier, users_for_identifier
         self.assertEqual(count_for_identifier('crowded@example.com'), self.total)
         self.assertEqual(len(users_for_identifier('crowded@example.com')), self.cap)
+
+
+@patch('myapp.views.notify_mp3juug', nothing)
+class RenameWithALibraryTests(ApiTestCase):
+    """Library.username used to be a foreign key to User.username rather than
+    to the pk, so the username string was copied into every playlist row and
+    guarded by a constraint. Renaming an account that owned a playlist raised
+    "FOREIGN KEY constraint failed", which AccountView.patch caught and
+    reported as "That username is already taken" — a message that sends
+    someone off trying other names when no name would have worked. 141 of the
+    153 live accounts owned a library, so this was broken for nearly everyone.
+    Migration 0008 retargets the key at the pk."""
+
+    def signup(self, email='fan@example.com'):
+        res = self.client.post(
+            '/musicv2/', {'email': email}, content_type='application/json',
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        user = User.objects.get(email__iexact=email)
+        return res.json()['access'], user
+
+    def give_library(self, user, how_many_songs=2):
+        song_rows = [
+            Song.objects.create(song=f'track {i}', artist_name='someone', email='x@example.com')
+            for i in range(how_many_songs)
+        ]
+        lib = Library.objects.create(username=user, name='Playlist001')
+        lib.song.add(*song_rows)
+        return lib
+
+    def rename(self, access, to):
+        return self.client.patch(
+            '/me/', {'username': to}, content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {access}',
+        )
+
+    def test_an_account_holding_a_playlist_can_be_renamed(self):
+        access, user = self.signup()
+        self.give_library(user)
+        res = self.rename(access, 'chosenname')
+        self.assertEqual(res.status_code, 200, res.content)
+        user.refresh_from_db()
+        self.assertEqual(user.username, 'chosenname')
+
+    def test_the_playlist_follows_the_rename(self):
+        access, user = self.signup()
+        lib = self.give_library(user)
+        self.rename(access, 'chosenname')
+        user.refresh_from_db()
+        self.assertEqual(list(Library.objects.filter(username=user).values_list('pk', flat=True)), [lib.pk])
+
+    def test_the_songs_stay_attached(self):
+        access, user = self.signup()
+        self.give_library(user, how_many_songs=3)
+        self.rename(access, 'chosenname')
+        user.refresh_from_db()
+        lib = Library.objects.get(username=user)
+        self.assertEqual(lib.song.count(), 3)
+
+    def test_the_playlist_is_still_served_by_the_api_after_a_rename(self):
+        # The endpoint the library page actually calls, not just the model.
+        access, user = self.signup()
+        self.give_library(user, how_many_songs=2)
+        self.rename(access, 'chosenname')
+        res = self.client.get('/playlists/', HTTP_AUTHORIZATION=f'Bearer {access}')
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(len(res.json()), 1)
+        self.assertEqual(res.json()[0]['song_count'], 2)
+
+    def test_the_old_token_still_works_after_a_rename(self):
+        # The JWT carries the user id, so a rename must not sign anyone out.
+        access, user = self.signup()
+        self.give_library(user)
+        self.rename(access, 'chosenname')
+        me = self.client.get('/me/', HTTP_AUTHORIZATION=f'Bearer {access}')
+        self.assertEqual(me.status_code, 200, me.content)
+        self.assertEqual(me.json()['username'], 'chosenname')
+
+    def test_a_genuinely_taken_name_is_still_refused_with_that_reason(self):
+        # The "already taken" message must keep meaning what it says.
+        User.objects.create_user(username='occupied', email='o@example.com', password='passphrase1x')
+        access, user = self.signup()
+        self.give_library(user)
+        res = self.rename(access, 'occupied')
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('taken', res.json()['error'].lower())
+
+    def test_renaming_does_not_disturb_another_accounts_playlists(self):
+        access, user = self.signup()
+        self.give_library(user)
+        other = User.objects.create_user(username='bystander', email='bz@example.com', password='passphrase1x')
+        other_lib = self.give_library(other)
+        self.rename(access, 'chosenname')
+        self.assertEqual(list(Library.objects.filter(username=other).values_list('pk', flat=True)), [other_lib.pk])
+
+    def test_the_fk_points_at_the_pk_not_the_username(self):
+        field = Library._meta.get_field('username')
+        self.assertEqual(
+            field.target_field.name, 'id',
+            'back to targeting username — renames will break again',
+        )
