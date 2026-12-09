@@ -1,4 +1,5 @@
 "use client";
+import type { ReactNode } from "react";
 
 import { useMemo } from "react";
 import Link from "next/link";
@@ -13,10 +14,14 @@ export function LibraryScreen({
   tracks,
   title = "Your Library",
   backHref,
+  headerAction,
 }: {
   tracks: Track[];
   title?: string;
   backHref?: string;
+  // Rendered under the title. Used by a playlist page for its rename
+  // control, which belongs with the name rather than in the track list.
+  headerAction?: ReactNode;
 }) {
   const { currentTrack, isPaused, playQueue, togglePlay, shuffle, toggleShuffle } = usePlayer();
 
@@ -57,6 +62,7 @@ export function LibraryScreen({
             </Link>
           )}
           <h1 className="truncate text-3xl font-bold tracking-tight text-[var(--theme-fg)]">{title}</h1>
+          {headerAction}
         </div>
         <div className="mt-1 flex items-center justify-between">
           <p className="text-sm text-white/40">

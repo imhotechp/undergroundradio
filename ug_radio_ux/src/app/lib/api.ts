@@ -23,6 +23,10 @@ export interface Track {
 export interface Playlist {
   id: number;
   name: string;
+  // The juug's name as mp3juug delivered it. Blank on playlists made before
+  // mp3juug started sending it, and on any delivery that carried none — in
+  // which case there is nothing to revert to and the UI doesn't offer it.
+  original_name?: string;
   coverArt?: string;
   song_count: number;
 }
@@ -30,6 +34,7 @@ export interface Playlist {
 export interface PlaylistDetail {
   id: number;
   name: string;
+  original_name?: string;
   songs: Track[];
 }
 
@@ -197,6 +202,22 @@ export async function getPlaylists(): Promise<Playlist[]> {
 
 export async function getPlaylist(id: string): Promise<PlaylistDetail> {
   return apiFetch(`/playlists/${id}/`);
+}
+
+export interface PlaylistNameResult {
+  id: number;
+  name: string;
+  original_name: string;
+  reverted: boolean;
+}
+
+export async function renamePlaylist(id: string | number, name: string): Promise<PlaylistNameResult> {
+  return apiFetch(`/playlists/${id}/`, { method: "PATCH", body: JSON.stringify({ name }) });
+}
+
+/** Puts back the name mp3juug delivered. 400s if the playlist never had one. */
+export async function revertPlaylistName(id: string | number): Promise<PlaylistNameResult> {
+  return apiFetch(`/playlists/${id}/`, { method: "PATCH", body: JSON.stringify({ revert: true }) });
 }
 
 export async function getMe(): Promise<Profile> {
